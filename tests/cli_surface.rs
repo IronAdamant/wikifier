@@ -139,8 +139,8 @@ fn mcp_stdio_is_newline_delimited_json() {
             .and_then(|v| v.as_array())
             .unwrap_or_else(|| panic!("{name} schema {tool}"));
         assert!(
-            required.iter().any(|v| v.as_str() == Some("project_root")),
-            "{name} required {required:?}"
+            !required.iter().any(|v| v.as_str() == Some("project_root")),
+            "{name} still requires project_root: {required:?}"
         );
     }
 

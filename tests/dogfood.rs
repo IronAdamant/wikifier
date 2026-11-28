@@ -283,6 +283,7 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
         "src/main.rs",
         "src/mcp.rs",
         "src/mcp_groups.rs",
+        "src/ready.rs",
         "src/worktree.rs",
         "tests/agent_args.rs",
         // These reach `api.rs` through `pub use api::{...}` in `src/lib.rs` (5.6.0).
@@ -293,6 +294,7 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
         "tests/contract_gaps.rs",
         "tests/dogfood.rs",
         "tests/drift_alerts.rs",
+        "tests/hints_disabled.rs",
         "tests/layout_and_turns.rs",
         "tests/limit_rule.rs",
         "tests/m5_fixes.rs",
@@ -300,6 +302,7 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
         "tests/parity_fixes.rs",
         "tests/protocol_v07.rs",
         "tests/robustness.rs",
+        "tests/round3.rs",
         "tests/rust_reexports.rs",
         "tests/skip_maps.rs",
         "tests/speed_paths.rs",

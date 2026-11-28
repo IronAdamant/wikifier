@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::artifacts::{self, HealthRow, JournalEntry};
 use crate::cache::{self, FileUpdate, Session};
+use crate::hints;
 use crate::jsonutil::Json;
 use crate::scope::{self, Scope};
 use crate::sha256::{content_sha256_prefixed, file_sha256_prefixed};
@@ -84,23 +85,133 @@ fn fail(error_type: &str, error: impl Into<String>) -> Json {
     ])
 }
 
-/// A lookup on a path that is neither on disk nor in the map fails with a next step,
-/// instead of a `success: true` reply whose fields are all empty.
-fn unknown_file(root: &Path, rel: &str) -> Option<Json> {
+/// The scope as one phrase for an answer: `crates, games` or `whole tree`.
+fn scope_phrase(scope: &Scope) -> String {
+    if scope.full_tree || scope.prefixes.is_empty() {
+        "whole tree".to_string()
+    } else {
+        scope.prefixes.join(", ")
+    }
+}
+
+/// C5: a reader asked for the map and there is none. Build it now (about 800 files take
+/// seconds) instead of answering from nothing. A build that cannot run, or finds no
+/// files, is an error-shaped answer that names the cause and the next call.
+fn ensure_map(root: &Path) -> Result<(), Json> {
+    let _ = crate::legacy_cache::import_if_empty(root);
+    if !cache::all_paths(root).is_empty() {
+        return Ok(());
+    }
+    let built = update_maps_run(
+        root,
+        &MapRun {
+            full: false,
+            quiet: true,
+            directory: None,
+            max_files: None,
+            stream: false,
+        },
+    );
+    if built.get("success").and_then(|s| s.as_bool()) != Some(true) {
+        let why = built
+            .get("error")
+            .and_then(|s| s.as_str())
+            .unwrap_or("the build failed");
+        return Err(fail(
+            "MapUnavailable",
+            format!(
+                "There is no map of {} yet and building it failed: {why}. Fix the scope in map_paths.txt, then call {}.",
+                root.display(),
+                crate::hints::call("update_maps", "", "wikifier update-maps")
+            ),
+        ));
+    }
+    if cache::all_paths(root).is_empty() {
+        let scope = scope::detect(root);
+        return Err(fail(
+            "EmptyMap",
+            format!(
+                "The map of {} holds no files after a build (scope: {}). Put the source folders in map_paths.txt, then call {}.",
+                root.display(),
+                scope_phrase(&scope),
+                crate::hints::call("update_maps", "", "wikifier update-maps")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Why `rel` is not in the map, in one sentence with the call that fixes it where there is one.
+fn not_in_map_note(root: &Path, rel: &str) -> String {
+    let scope = scope::detect(root);
+    let mut note = format!("{rel} is not in the map (scope: {})", scope_phrase(&scope));
+    if let Some((dir, n)) = scope::uncovered_home(&scope, rel) {
+        note.push_str(&format!(
+            ". {dir}/ holds {n} source files outside the scope; to include it: {}",
+            crate::hints::call(
+                "update_maps",
+                "{\"add_uncovered\":true}",
+                "wikifier update-maps --add-uncovered"
+            )
+        ));
+    } else if !scope::is_source(Path::new(rel)) {
+        note.push_str(". It is not a source file type the map parses");
+    } else {
+        note.push_str(&format!(
+            ". It is outside the scope or excluded by exclude_patterns.txt; {} shows what is mapped",
+            hints::name("list_paths", "wikifier list-paths")
+        ));
+    }
+    note
+}
+
+/// A lookup on a path that is not in the map. `strict` (dependents, dependencies) refuses
+/// any path the map does not hold, even one on disk: an empty dependents list must only
+/// ever mean "mapped, and nothing imports it". A lenient lookup lets a file that exists on
+/// disk through (a new file, a wiki read) and fails only for a path found nowhere.
+fn unknown_file(root: &Path, rel: &str, strict: bool) -> Option<Json> {
     if rel.is_empty() {
         return Some(fail(
             "ValueError",
             "file is required: pass a project-relative path such as src/main.rs",
         ));
     }
-    if root.join(rel).exists() || cache::all_paths(root).iter().any(|p| p == rel) {
+    if let Err(err) = ensure_map(root) {
+        return Some(err);
+    }
+    if cache::all_paths(root).iter().any(|p| p == rel) {
         return None;
+    }
+    let on_disk = root.join(rel).exists();
+    // A source file inside the scope that the map has not seen yet (new, or the map is
+    // behind): bring the map up to date once, then look again.
+    if on_disk && scope::is_source(Path::new(rel)) && scope::in_scope(&scope::detect(root), rel) {
+        let _ = update_maps_run(
+            root,
+            &MapRun {
+                full: false,
+                quiet: true,
+                directory: None,
+                max_files: None,
+                stream: false,
+            },
+        );
+        if cache::all_paths(root).iter().any(|p| p == rel) {
+            return None;
+        }
+    }
+    if on_disk && !strict {
+        return None;
+    }
+    if on_disk {
+        return Some(fail("NotInMap", not_in_map_note(root, rel)));
     }
     Some(fail(
         "FileNotFound",
         format!(
-            "{rel} is not on disk under {} and not in the map. Pass a path relative to the project root; list_paths shows the mapped files.",
-            root.display()
+            "{rel} is not on disk under {} and not in the map. Pass a path relative to the project root; {} shows the mapped files.",
+            root.display(),
+            hints::name("list_paths", "wikifier list-paths")
         ),
     ))
 }
@@ -173,7 +284,7 @@ fn root_or_err(root: Option<&Path>) -> Result<PathBuf, Json> {
 }
 
 fn scope_json(scope: &Scope) -> Json {
-    Json::obj(vec![
+    let mut value = Json::obj(vec![
         ("ok", Json::Bool(scope.ok)),
         ("container", Json::Bool(scope.container)),
         ("child_project_count", Json::Int(scope.child_count as i64)),
@@ -209,7 +320,43 @@ fn scope_json(scope: &Scope) -> Json {
             "warnings",
             Json::Array(scope.warnings.iter().cloned().map(Json::String).collect()),
         ),
-    ])
+    ]);
+    if !scope.uncovered.is_empty() {
+        value.insert(
+            "uncovered",
+            Json::Array(
+                scope
+                    .uncovered
+                    .iter()
+                    .map(|(dir, n)| {
+                        Json::obj(vec![
+                            ("dir", Json::String(dir.clone())),
+                            ("source_files", Json::Int(*n as i64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    value
+}
+
+/// One line naming the folders outside the scope and the call that adds them.
+fn uncovered_note(scope: &Scope) -> Option<String> {
+    if scope.uncovered.is_empty() {
+        return None;
+    }
+    let list = scope
+        .uncovered
+        .iter()
+        .map(|(d, n)| format!("{d}/ ({n} source files)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "source folders outside the scope ({}): {list}. Dependents of files there come back as not in the map. To include them: {}",
+        scope.prefixes.join(", "),
+        crate::hints::call("update_maps", "{\"add_uncovered\":true}", "wikifier update-maps --add-uncovered"),
+    ))
 }
 
 fn is_red(status: &str) -> bool {
@@ -428,6 +575,9 @@ fn update_maps_inner(root: &Path, run: &MapRun, only: Option<&BTreeSet<String>>)
         &mut to_parse,
     );
     let mut warnings = analysis.warnings.clone();
+    if run.directory.is_none() {
+        warnings.extend(uncovered_note(&scope));
+    }
     let mut low_conf_updates = Vec::new();
     for (path, rel, mtime, size, hash) in &to_parse {
         let _ = path;
@@ -879,7 +1029,7 @@ pub fn dependency_report(root: &Path, rel: &str, full: bool) -> Json {
     let _ = crate::legacy_cache::import_if_empty(root);
     let rel = scope::rel_arg(root, rel);
     let rel = rel.as_str();
-    if let Some(err) = unknown_file(root, rel) {
+    if let Some(err) = unknown_file(root, rel, true) {
         return err;
     }
     match cache::load_dependency_view(root, rel) {
@@ -969,7 +1119,7 @@ pub fn load_dependents(root: &Path, rel: &str) -> Json {
     let _ = crate::legacy_cache::import_if_empty(root);
     let rel = scope::rel_arg(root, rel);
     let rel = rel.as_str();
-    if let Some(err) = unknown_file(root, rel) {
+    if let Some(err) = unknown_file(root, rel, true) {
         return err;
     }
     match cache::load_dependents(root, rel) {
@@ -989,9 +1139,14 @@ pub fn list_paths(root: &Path, prefix: &str) -> Json {
 }
 
 pub fn list_paths_at(root: &Path, prefix: &str, depth: i64, max_files: Option<usize>) -> Json {
-    let _ = crate::legacy_cache::import_if_empty(root);
+    if let Err(err) = ensure_map(root) {
+        return err;
+    }
     let mut paths = cache::list_prefix(root, prefix).unwrap_or_default();
     let pref = prefix.trim_matches('/');
+    if paths.is_empty() && !pref.is_empty() {
+        return fail("NotInMap", not_in_map_note(root, pref));
+    }
     if depth <= 0 {
         let mut truncated = false;
         if let Some(max) = max_files {
@@ -1256,7 +1411,10 @@ pub fn suggest_next_with(root: &Path, directory: Option<&str>, all_alerts: bool)
         }
         if row.status.contains("Red") || row.status.contains('🔴') {
             actions.push(Json::obj(vec![
-                ("action", Json::String("record_deletion".into())),
+                (
+                    "action",
+                    Json::String(hints::name("record_deletion", "file_deleted")),
+                ),
                 ("file", Json::String(row.file)),
                 ("priority", Json::Int(1)),
                 ("reason", Json::String(row.reason)),
@@ -1309,7 +1467,10 @@ pub fn suggest_next_with(root: &Path, directory: Option<&str>, all_alerts: bool)
             ("priority", Json::Int(5)),
             (
                 "reason",
-                Json::String("Health clean. Use prepare_edit for lookup.".into()),
+                Json::String(format!(
+                    "Health clean. Use {} for lookup.",
+                    hints::name("prepare_edit", "wikifier prepare-edit")
+                )),
             ),
         ]));
     }
@@ -1644,7 +1805,7 @@ pub fn prepare_edit(root: &Path, file: &str) -> Json {
     let rel = scope::rel_arg(root, file);
     let rel = rel.as_str();
     let _ = crate::legacy_cache::import_if_empty(root);
-    if let Some(err) = unknown_file(root, rel) {
+    if let Some(err) = unknown_file(root, rel, false) {
         return err;
     }
     let deps = cache::load_dependencies(root, rel).unwrap_or_default();
@@ -1652,6 +1813,7 @@ pub fn prepare_edit(root: &Path, file: &str) -> Json {
     let row = artifacts::read_health(root)
         .into_iter()
         .find(|r| r.file == rel);
+    let in_map = cache::all_paths(root).iter().any(|p| p == rel);
     let mut value = ok(vec![
         ("file", Json::String(rel.into())),
         (
@@ -1690,6 +1852,10 @@ pub fn prepare_edit(root: &Path, file: &str) -> Json {
             "changed_lines",
             crate::drift::lines_json(&row.changed_lines),
         );
+    }
+    if !in_map {
+        value.insert("in_map", Json::Bool(false));
+        value.insert("note", Json::String(not_in_map_note(root, rel)));
     }
     value
 }
@@ -2131,7 +2297,9 @@ pub fn cycles(root: &Path) -> Json {
 }
 
 pub fn cycles_view(root: &Path, analysis: bool, max_items: Option<usize>) -> Json {
-    let _ = crate::legacy_cache::import_if_empty(root);
+    if let Err(err) = ensure_map(root) {
+        return err;
+    }
     let edges = cache::edges(root);
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (src, dst) in &edges {
@@ -2412,6 +2580,29 @@ pub fn record_changes_opts(
     green: bool,
     dry_run: bool,
 ) -> Json {
+    record_changes_from(
+        root,
+        reason_lines,
+        default_reason,
+        only,
+        since,
+        green,
+        dry_run,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_changes_from(
+    root: &Path,
+    reason_lines: &[String],
+    default_reason: Option<&str>,
+    only: &[String],
+    since: Option<&str>,
+    green: bool,
+    dry_run: bool,
+    from_commits: bool,
+) -> Json {
     let _lock = if dry_run {
         None
     } else {
@@ -2448,9 +2639,18 @@ pub fn record_changes_opts(
     }
     let mut missing = Vec::new();
     let mut planned: Vec<(GitChange, String)> = Vec::new();
+    let subjects = if from_commits {
+        match commit_subjects(root, since) {
+            Ok(map) => map,
+            Err(err) => return fail("GitUnavailableError", err),
+        }
+    } else {
+        BTreeMap::new()
+    };
     for change in &selected {
-        let why =
-            reason_for(&change.path, &reasons).or_else(|| default_reason.map(|s| s.to_string()));
+        let why = reason_for(&change.path, &reasons)
+            .or_else(|| subjects.get(&change.path).cloned())
+            .or_else(|| default_reason.map(|s| s.to_string()));
         match why {
             Some(why) => planned.push((change.clone(), why)),
             None => missing.push(change.path.clone()),
@@ -2619,8 +2819,69 @@ struct GitChange {
     deleted: bool,
 }
 
+/// The commit subjects that touched each path in `since` (a range `A..B`, or a single ref
+/// meaning `ref..HEAD`), oldest first, joined with "; ". Renames are read as a delete and an add.
+fn commit_subjects(root: &Path, since: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let Some(since) = since else {
+        return Err("from_commits needs since: a range such as main..HEAD or HEAD~1..HEAD".into());
+    };
+    let range = if since.contains("..") {
+        since.to_string()
+    } else {
+        format!("{since}..HEAD")
+    };
+    let out = std::process::Command::new("git")
+        .args(["-C", &root.display().to_string(), "log", "--no-renames"])
+        .args(["--reverse", "--format=%x01%s", "--name-only", &range])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "git log {range} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut per_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut subject = String::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(s) = line.strip_prefix('\u{1}') {
+            subject = s.trim().to_string();
+        } else if !line.trim().is_empty() {
+            let subjects = per_path.entry(line.trim().to_string()).or_default();
+            if !subjects.contains(&subject) {
+                subjects.push(subject.clone());
+            }
+        }
+    }
+    Ok(per_path
+        .into_iter()
+        .map(|(path, subjects)| {
+            let more = subjects.len().saturating_sub(3);
+            let mut text = subjects[..subjects.len().min(3)].join("; ");
+            if more > 0 {
+                text.push_str(&format!(" (+{more} more commits)"));
+            }
+            (path, text)
+        })
+        .collect())
+}
+
 fn git_changes(root: &Path, since: Option<&str>) -> Result<Vec<GitChange>, String> {
     let root_s = root.display().to_string();
+    if let Some(range) = since.filter(|s| s.contains("..")) {
+        // A merge: exactly the files that range changed; the working tree is not consulted.
+        let diff = std::process::Command::new("git")
+            .args(["-C", &root_s, "diff", "--name-status", range])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !diff.status.success() {
+            return Err(format!(
+                "git diff {range} failed: {}",
+                String::from_utf8_lossy(&diff.stderr).trim()
+            ));
+        }
+        return Ok(parse_name_status(&String::from_utf8_lossy(&diff.stdout)));
+    }
     if let Some(since) = since {
         let diff = std::process::Command::new("git")
             .args(["-C", &root_s, "diff", "--name-status", since])
@@ -4110,7 +4371,16 @@ pub(crate) fn dispatch_main(
             let directory = flags.get("directory").cloned().filter(|s| s != "true");
             let max_files = Cap::from_flags(flags, &["max-files", "max_files"]).max();
             let stream = flag_on(flags, "stream");
-            update_maps_run(
+            let mut added = Vec::new();
+            if (flag_on(flags, "add-uncovered") || flag_on(flags, "add_uncovered"))
+                && directory.is_none()
+            {
+                match scope::add_uncovered(root, &scope::detect(root)) {
+                    Ok(dirs) => added = dirs,
+                    Err(err) => return fail("ScopeError", err),
+                }
+            }
+            let mut reply = update_maps_run(
                 root,
                 &MapRun {
                     full,
@@ -4119,7 +4389,11 @@ pub(crate) fn dispatch_main(
                     max_files,
                     stream,
                 },
-            )
+            );
+            if !added.is_empty() {
+                reply.insert("added_to_scope", strings(&added));
+            }
+            reply
         }
         "health" => {
             let format = if flag_on(flags, "summary") {
@@ -4203,11 +4477,25 @@ pub(crate) fn dispatch_main(
             ])
         }
         "why-file" | "why_file" | "why" => {
-            let entries = artifacts::read_journal(root, None)
+            let journal = artifacts::read_journal(root, None);
+            let journal_total = journal.len();
+            let entries = journal
                 .into_iter()
                 .filter(|e| e.file == file)
                 .collect::<Vec<_>>();
-            ok(vec![
+            let note = if !entries.is_empty() {
+                None
+            } else if journal_total == 0 {
+                Some(format!(
+                    "The journal is empty: nothing has been recorded yet, so this says nothing about {file}. After a merge, record why files changed with {}.",
+                    hints::call("record_changes", "{\"since\":\"<base>..HEAD\",\"from_commits\":true}", "wikifier record-changes --since <base>..HEAD --from-commits")
+                ))
+            } else {
+                Some(format!(
+                    "No reason is recorded for {file} ({journal_total} entries exist for other files). Git history may still say why: git log -- {file}"
+                ))
+            };
+            let mut reply = ok(vec![
                 ("file", Json::String(file.into())),
                 (
                     "entries",
@@ -4223,7 +4511,11 @@ pub(crate) fn dispatch_main(
                             .collect(),
                     ),
                 ),
-            ])
+            ]);
+            if let Some(note) = note {
+                reply.insert("note", Json::String(note));
+            }
+            reply
         }
         "search-journal" | "search_journal" => {
             let q = flags
@@ -4314,7 +4606,7 @@ pub(crate) fn dispatch_main(
             ),
         ]),
         "get_file_wiki" => {
-            if let Some(err) = unknown_file(root, file) {
+            if let Some(err) = unknown_file(root, file, false) {
                 return err;
             }
             let (path, wiki) = crate::wiki_files::read_wiki(root, file);
@@ -4350,7 +4642,7 @@ pub(crate) fn dispatch_main(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            record_changes_opts(
+            record_changes_from(
                 root,
                 &lines,
                 flags.get("default").map(|s| s.as_str()),
@@ -4358,6 +4650,7 @@ pub(crate) fn dispatch_main(
                 flags.get("since").map(|s| s.as_str()),
                 flag_on(flags, "green"),
                 flag_on(flags, "dry-run"),
+                flag_on(flags, "from-commits") || flag_on(flags, "from_commits"),
             )
         }
         "seed-health" => match seed_health_from_map(root) {
@@ -4445,6 +4738,7 @@ pub(crate) fn dispatch_main(
                 follow,
             )
         }
+        "ready" => crate::ready::ready(root),
         "help" => ok(vec![(
             "commands",
             Json::Array(
@@ -4493,6 +4787,7 @@ pub const CLI_COMMANDS: &[&str] = &[
     "autonomous-status",
     "metrics-snapshot",
     "list-core-tools",
+    "ready",
     "init",
     "monitor",
     "serve",
