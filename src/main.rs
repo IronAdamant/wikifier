@@ -86,6 +86,8 @@ fn main() -> ExitCode {
             || a == "--no-copy"
             || a == "--no-gitignore"
             || a == "--no-map"
+            || a == "--from-commits"
+            || a == "--add-uncovered"
         {
             flags.insert(a.trim_start_matches('-').to_string(), "true".into());
             i += 1;
@@ -131,6 +133,15 @@ fn main() -> ExitCode {
         // aliases already listed; unknown falls through to dispatch
     }
     let value = api::dispatch(&command, &root, &positional, &flags);
+    if command == "ready" && !flags.contains_key("json") {
+        let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        let mut out = format!("{}\n", text("summary"));
+        if !text("fix").is_empty() {
+            out.push_str(&format!("fix: {}\n", text("fix")));
+        }
+        flush_stdout(&out);
+        return ExitCode::SUCCESS;
+    }
     let success = value
         .get("success")
         .and_then(|s| s.as_bool())
@@ -246,7 +257,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "check-changes" => ("check-changes", "Compare watched files with their Green baselines; mark drifted files Yellow and list them."),
         "record-change" => ("record-change FILE WHY [--no-map]", "Journal why FILE changed, mark it actionable, and add its pending item. A source file in the map scope that is new or changed is also parsed into the map (one file, no update-maps needed); --no-map or WIKIFIER_RECORD_MAP=0 skips that."),
         "mark-green" => ("mark-green FILE [WHY] [--force]", "Check FILE's wiki against its public symbols and mark it Green. --force needs WHY."),
-        "record-changes" => ("record-changes [-r PATH=WHY]... [--reasons FILE] [--default WHY] [--only P]... [--since REF] [--green] [--dry-run]", "Record every file git reports as changed, with reasons per path, glob, or dir/."),
+        "record-changes" => ("record-changes [-r PATH=WHY]... [--reasons FILE] [--default WHY] [--only P]... [--since REF|A..B] [--from-commits] [--green] [--dry-run]", "Record every file git reports as changed, with reasons per path, glob, or dir/. At a merge: --since A..B --from-commits uses the commits' subjects as reasons."),
         "record-deletion" => ("record-deletion FILE [WHY]", "Journal a removed file, mark it Red, and drop it from the map."),
         "session-bootstrap" => ("session-bootstrap [--directory D] [--limit N]", "Readiness, health counts, next actions, and the mapped files (capped by --limit)."),
         "suggest-next" => ("suggest-next [--json|--text]", "The next agent actions, highest priority first."),
@@ -259,7 +270,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "cycles" => ("cycles [--max-items N] [--no-analysis]", "Import cycles with break hints and the most depended-on files."),
         "journal" => ("journal [YYYY-MM-DD] [--limit N]", "Journal entries for one day (today by default)."),
         "issues" => ("issues", "The same actions list as suggest-next."),
-        "update-maps" => ("update-maps [--full] [--directory D] [--max-files N] [--stream] [--quiet]", "Parse changed files and rewrite the dependency map, library.md, and folder cards."),
+        "update-maps" => ("update-maps [--full] [--directory D] [--max-files N] [--stream] [--quiet] [--add-uncovered]", "Parse changed files and rewrite the dependency map, library.md, and folder cards."),
         "health" => ("health [--summary] [--limit N] [--format text]", "The health matrix: counts and entries (Red and actionable Yellow first under --limit)."),
         "validate" => ("validate", "Check health coverage and that the forward and reverse indexes agree."),
         "rebuild-cache" => ("rebuild-cache", "Rebuild the reverse index from the forward index."),
@@ -276,6 +287,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "cache-status" => ("cache-status", "The cache backend and the mapped file count."),
         "autonomous-status" => ("autonomous-status", "Readiness and scope; exit 2 on a scope error."),
         "metrics-snapshot" => ("metrics-snapshot", "Write health counts to .wikifier_staging/metrics_latest.json and append them to metrics_history.jsonl."),
+        "ready" => ("ready [--json]", "One line: is the map ready (ready, empty, stale or damaged), what it holds, and the call that fixes it. Exit 0 either way."),
         "list-core-tools" => ("list-core-tools", "The daily core tools and the full MCP tool list."),
         "init" => ("init [DIR] [--layout contained|root] [--no-copy] [--no-gitignore]", "Create the path lists, empty health, pending, library, journal, and index.html in DIR (or --target). A new project keeps them under .wikifier/ (layout contained); a project that already has them in its root keeps that layout. In a git repo, adds a marked .gitignore block for the files that are neither tracked nor ignored."),
         "monitor" => ("monitor [--interval SECONDS]", "Repeat check-changes and the modularity pass until stopped. Default interval is health_interval_s from .wikifier/config (30s). Does not run update-maps."),

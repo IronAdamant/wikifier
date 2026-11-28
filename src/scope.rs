@@ -40,7 +40,14 @@ pub struct Scope {
     pub warnings: Vec<String>,
     pub bare_dot: bool,
     pub ok: bool,
+    /// Top-level folders that hold source files but sit outside the scope, with a count of
+    /// their source files (capped). `map_paths.txt` is written once at `init`; a folder added
+    /// later (`tools/` on Specula) is silently left out unless this list says so.
+    pub uncovered: Vec<(String, usize)>,
 }
+
+/// Most source files counted per uncovered folder; the count reads "N+" past it.
+pub const UNCOVERED_COUNT_CAP: usize = 5000;
 
 impl Scope {
     pub fn allows_walk(&self) -> bool {
@@ -74,7 +81,13 @@ pub fn detect(root: &Path) -> Scope {
         ));
     }
     let ok = warnings.is_empty();
+    let uncovered = if container || full_tree || prefixes.is_empty() {
+        Vec::new()
+    } else {
+        uncovered_dirs(root, &prefixes)
+    };
     Scope {
+        uncovered,
         prefixes,
         full_tree: full_tree && missing.is_empty() && !container,
         missing_dirs: missing,
@@ -85,6 +98,73 @@ pub fn detect(root: &Path) -> Scope {
         bare_dot,
         ok,
     }
+}
+
+/// Top-level folders with source files that no prefix covers (a prefix covers a folder when it
+/// is that folder, sits inside it, or contains it). Honours `exclude_patterns.txt` and the
+/// default excludes, so `target/` and `node_modules/` never show up.
+pub fn uncovered_dirs(root: &Path, prefixes: &[String]) -> Vec<(String, usize)> {
+    let (ex_names, ex_globs) = excludes(root);
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let path = ent.path();
+        if name.starts_with('.')
+            || ex_names.iter().any(|n| n == &name)
+            || ex_globs.iter().any(|g| fnmatch(g, &name))
+            || !path.is_dir()
+        {
+            continue;
+        }
+        let covered = prefixes.iter().any(|p| {
+            p == &name || p.starts_with(&format!("{name}/")) || name.starts_with(&format!("{p}/"))
+        });
+        if covered {
+            continue;
+        }
+        let mut files = Vec::new();
+        walk(root, &path, &ex_names, &ex_globs, &mut files);
+        if !files.is_empty() {
+            found.push((name, files.len().min(UNCOVERED_COUNT_CAP)));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The uncovered top-level folder that holds `rel`, with its source-file count.
+pub fn uncovered_home<'a>(scope: &'a Scope, rel: &str) -> Option<&'a (String, usize)> {
+    scope
+        .uncovered
+        .iter()
+        .find(|(dir, _)| rel == dir || rel.starts_with(&format!("{dir}/")))
+}
+
+/// Add every uncovered folder to `map_paths.txt` and `monitored_paths.txt`. Returns the
+/// folders added. Both files are written back whole: comments and order are kept.
+pub fn add_uncovered(root: &Path, scope: &Scope) -> Result<Vec<String>, String> {
+    let dirs: Vec<String> = scope.uncovered.iter().map(|(d, _)| d.clone()).collect();
+    if dirs.is_empty() {
+        return Ok(dirs);
+    }
+    for name in ["map_paths.txt", "monitored_paths.txt"] {
+        let path = crate::worktree::state_write(root, name);
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let have = read_path_list(root, name);
+        for dir in &dirs {
+            if !have.iter().any(|h| h == dir) {
+                text.push_str(&format!("{dir}/\n"));
+            }
+        }
+        fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(dirs)
 }
 
 fn child_projects(root: &Path) -> (usize, Vec<String>) {
@@ -390,4 +470,17 @@ pub fn rel_arg(root: &Path, file: &str) -> String {
         rel = rest;
     }
     rel.to_string()
+}
+
+/// True when `rel` sits under a scope prefix (or the scope is the whole tree). Says nothing
+/// about `exclude_patterns.txt`: a file excluded there stays out of the map after a build.
+pub fn in_scope(scope: &Scope, rel: &str) -> bool {
+    if scope.container || !scope.missing_dirs.is_empty() {
+        return false;
+    }
+    scope.full_tree
+        || scope
+            .prefixes
+            .iter()
+            .any(|p| rel == p || rel.starts_with(&format!("{p}/")))
 }

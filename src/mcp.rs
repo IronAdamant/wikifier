@@ -223,15 +223,24 @@ fn extra_props(name: &str) -> Vec<(&'static str, Json)> {
             "limit",
             integer("Entries to list. Unset or 0 lists every entry."),
         )),
-        "record_changes" => props.push(("reasons", Json::obj(vec![
-            ("type", Json::String("object".into())),
-            ("description", Json::String("Map of path, glob, or dir/ to a reason. A string array of PATH=REASON lines also works.".into())),
-        ]))),
+        "record_changes" => {
+            props.push(("reasons", Json::obj(vec![
+                ("type", Json::String("object".into())),
+                ("description", Json::String("Map of path, glob, or dir/ to a reason. A string array of PATH=REASON lines also works.".into())),
+            ])));
+            props.extend([
+                ("since", string_prop("Git ref or range. A range such as main..HEAD or HEAD~1..HEAD records the files that range changed (use it at a merge). A single ref records the changes since it. Omit for the working tree.")),
+                ("from_commits", boolean("With a range: a file's reason is the subjects of the commits that touched it. Explicit reasons and default win over it.")),
+                ("default", string_prop("Reason for every changed file that has none (and no commit subject).")),
+                ("dry_run", boolean("List what would be recorded; write nothing.")),
+            ]);
+        }
         "heal_stubs" | "list_healable_stubs" => props.push(("min_wiki_length", integer("Minimum wiki length. Default 350."))),
         "mark_green" => props.push(("force", boolean("Override a failed wiki check. Requires a reason."))),
         "update_maps" => props.extend([
             ("full", boolean("Rehash every file instead of skipping unchanged size and mtime.")),
             ("max_files", integer("Parse at most this many changed files. Re-run while files_remaining_dirty > 0.")),
+            ("add_uncovered", boolean("Add source folders that sit outside the scope (the update_maps reply lists them under scope.uncovered) to map_paths.txt and monitored_paths.txt, then map them.")),
             ("edges", boolean("Include the whole edge list. Off by default: it runs to hundreds of KB on a mid-size repo. Use get_dependencies for one file.")),
         ]),
         _ => {}
@@ -291,7 +300,7 @@ fn tool_spec(
             &[],
         ),
         "record_change" => (
-            "Record why one file changed (journal and health). Call after each edit. A new or changed source file joins the map too (no update_maps). Main checkout only.",
+            "Record why one file changed (journal and health). Call after each edit. A new or changed source file joins the map too. Main checkout only.",
             &["project_root", "file", "reason"],
             &[],
         ),
@@ -306,7 +315,7 @@ fn tool_spec(
             &["reason"],
         ),
         "record_changes" => (
-            "Record every file git reports changed in one call, with per-file reasons. Other tools' state (.claude, .trammel, .swarmnotes, ...) is skipped. Main checkout only.",
+            "At a merge, record why these files changed, in one call: since=\"<base>..HEAD\" with from_commits=true uses each file's commit subjects as the reasons. Or pass reasons per file. Other tools' state folders are skipped. Main checkout only.",
             &["project_root"],
             &[],
         ),
@@ -336,17 +345,17 @@ fn tool_spec(
             &[],
         ),
         "list_paths" => (
-            "List mapped files under a prefix, or per-folder counts. Faster than walking a large tree.",
+            "List the mapped files under a prefix, or per-folder counts. A prefix with no mapped files is an error that says why. Faster than walking a large tree.",
             &["project_root"],
             &["prefix"],
         ),
         "search_journal" => (
-            "Search the reasons agents recorded for changes, by file or text: the intent git log does not keep.",
+            "Search the recorded reasons for changes, by file or text: why files changed, which git log does not keep.",
             &["project_root", "query"],
             &["text"],
         ),
         "why_file" => (
-            "Why a file is the way it is: every reason agents recorded for it. Read it before you change a file you did not write; git log has commits, this has intent.",
+            "Why was this file changed: every reason recorded for it, which git log does not keep. Read it before you change a file you did not write, or at a merge conflict.",
             &["project_root", "file"],
             &[],
         ),
@@ -356,7 +365,7 @@ fn tool_spec(
             &[],
         ),
         "get_dependents" => (
-            "Every mapped file that imports this one, from resolved imports: Rust mod, crate::, super::, glob imports, and pub use re-exports followed to the defining file (4 hops; not macro-generated items, #[path] modules or cfg); JS/TS barrels and re-exports. Grep misses those and matches comments. Call it before you change a struct, trait, enum, signature or export. First 50, then per-directory counts.",
+            "Who breaks if I change this file: every mapped file that imports it, from resolved imports (Rust mod, crate::, super::, glob imports and pub use re-exports followed to the defining file; JS/TS barrels). Grep misses those and matches comments. Call it before you change a struct, trait, enum, signature or export. First 50, then per-directory counts. A file the map does not cover is an error, not an empty list.",
             &["project_root", "file"],
             &[],
         ),
@@ -401,7 +410,7 @@ fn tool_spec(
             &[],
         ),
         "update_maps" => (
-            "Parse the scoped tree and commit one cache generation for the whole run.",
+            "Rebuild or refresh the import map. Readers build it on first use, so call this to force a refresh, or with add_uncovered=true to include source folders the scope left out.",
             &["project_root"],
             &[],
         ),
@@ -452,7 +461,7 @@ pub fn tool_schema(name: &str) -> Json {
     let (description, required, optional) = tool_spec(name);
     let mut props = vec![(
         "project_root".into(),
-        string_prop("Absolute project root. Pass it on every call."),
+        string_prop("Absolute project root. Optional: defaults to the server's working directory (or WIKIFIER_PROJECT_ROOT)."),
     )];
     let mut fields: Vec<&str> = required
         .iter()
@@ -476,7 +485,7 @@ pub fn tool_schema(name: &str) -> Json {
     for (field, schema) in extra_props(name) {
         props.push((field.into(), schema));
     }
-    Json::obj(vec![
+    let mut spec = Json::obj(vec![
         ("name", Json::String(name.into())),
         ("description", Json::String(description.into())),
         (
@@ -489,14 +498,48 @@ pub fn tool_schema(name: &str) -> Json {
                     Json::Array(
                         required
                             .iter()
+                            .filter(|field| **field != "project_root")
                             .map(|field| Json::String((*field).into()))
                             .collect(),
                     ),
                 ),
             ]),
         ),
-    ])
+    ]);
+    if READ_ONLY_TOOLS.contains(&name) {
+        spec.insert(
+            "annotations",
+            Json::obj(vec![("readOnlyHint", Json::Bool(true))]),
+        );
+    }
+    spec
 }
+
+/// Tools that change nothing outside Wikifier's own rebuildable cache (a reader may build
+/// the map on first use). The harness builds its "safe for a reviewer" list from this.
+pub const READ_ONLY_TOOLS: &[&str] = &[
+    "get_dependencies",
+    "get_dependents",
+    "get_cycles",
+    "list_paths",
+    "why_file",
+    "search_journal",
+    "journal",
+    "get_file_wiki",
+    "prepare_edit",
+    "get_resolution_diagnostics",
+    "get_barrel_reports",
+    "get_incremental_status",
+    "list_core_tools",
+    "get_current_project_root",
+    "list_healable_stubs",
+    "suggest_next_actions",
+    "issues",
+    "get_files_needing_attention",
+    "health",
+    "validate",
+    "verify_wikis",
+];
 
 pub fn handle_message(msg: &Json) -> Option<Json> {
     let id = msg.get("id").cloned();
@@ -611,6 +654,28 @@ fn prompts_list() -> Json {
     )])
 }
 
+/// The project root for one call and where it came from: the `project_root` argument, else
+/// `WIKIFIER_PROJECT_ROOT`, else the server's working directory. A blank argument is used
+/// as given, so the error names it instead of quietly using something else.
+fn resolve_root(args: Option<&Json>) -> (PathBuf, &'static str) {
+    if let Some(given) = args
+        .and_then(|a| a.get("project_root"))
+        .and_then(|r| r.as_str())
+    {
+        return (PathBuf::from(given), "the project_root argument");
+    }
+    if let Some(var) = std::env::var("WIKIFIER_PROJECT_ROOT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        return (PathBuf::from(var), "WIKIFIER_PROJECT_ROOT");
+    }
+    (
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        "the server's working directory",
+    )
+}
+
 fn call_tool(msg: &Json) -> Json {
     let params = msg.get("params");
     let name = params
@@ -630,17 +695,7 @@ fn call_tool(msg: &Json) -> Json {
     if let Some(err) = missing_required(&name, args.as_ref()) {
         return tool_result(err, false, &name);
     }
-    let root = args
-        .as_ref()
-        .and_then(|a| a.get("project_root"))
-        .and_then(|r| r.as_str())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("WIKIFIER_PROJECT_ROOT")
-                .ok()
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let (root, root_source) = resolve_root(args.as_ref());
     let mut flags = BTreeMap::new();
     let mut positional = Vec::new();
     if let Some(file) = args
@@ -721,11 +776,20 @@ fn call_tool(msg: &Json) -> Json {
         }
     }
     for key in [
-        "full", "quiet", "stream", "green", "force", "dry_run", "dry-run", "summary",
+        "full",
+        "quiet",
+        "stream",
+        "green",
+        "force",
+        "dry_run",
+        "dry-run",
+        "summary",
+        "add_uncovered",
+        "from_commits",
     ] {
         if arg_on(args.as_ref(), key) {
-            let stored = if key == "dry_run" { "dry-run" } else { key };
-            flags.insert(stored.into(), "true".into());
+            let stored = key.replace('_', "-");
+            flags.insert(stored, "true".into());
         }
     }
     if let Some(only) = args.as_ref().and_then(|a| a.get("only")) {
@@ -828,7 +892,13 @@ fn call_tool(msg: &Json) -> Json {
         let value = if !root.is_dir() {
             Json::obj(vec![
                 ("success", Json::Bool(false)),
-                ("error", Json::String("project root does not exist".into())),
+                (
+                    "error",
+                    Json::String(format!(
+                        "project root {:?} ({root_source}) is not a directory. Omit project_root to use the server's working directory, or pass an absolute path.",
+                        root.display().to_string()
+                    )),
+                ),
                 ("error_type", Json::String("ProjectRootError".into())),
             ])
         } else {
@@ -1086,6 +1156,7 @@ pub fn serve_stdio() -> Result<(), String> {
     // A typo in WIKIFIER_TOOLS / WIKIFIER_DISABLE stops the server, so the MCP client
     // shows it as failed instead of serving a silently different tool set.
     // A block mistake in AGENTS.md only warns: an agent wrote it and reads the warning.
+    crate::hints::set_mcp_server();
     if let Err(message) = configure() {
         eprintln!("{message}");
         std::process::exit(2);

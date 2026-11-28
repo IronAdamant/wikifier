@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.7.0] - 2026-11-29
+
+From the Specula field report (two days behind Mem-Harness, about 60 agents).
+
+### Fixed
+- A source folder that `map_paths.txt` leaves out is no longer invisible. `map_paths.txt` is written once by `init`, so a folder added later (Specula's `tools/examen`) was never mapped, and `get_dependents` on its files answered an empty list with `success: true`. Now `update_maps` lists such folders in `scope.uncovered` (folder and source-file count) and in `warnings`, with the call that adds them. `update_maps` takes `add_uncovered: true` (CLI `--add-uncovered`) to add them to `map_paths.txt` and `monitored_paths.txt` and map them. On a copy of Specula's sources: 822 files and 6,421 edges before; 847 files and 6,517 edges after, and `tools/examen/src/cli.rs` has 6 dependents instead of none.
+- `get_dependents` and `get_dependencies` on a file the map does not hold no longer return an empty list. A source file inside the scope that the map has not seen yet is mapped on the spot; any other path answers `NotInMap`: "<file> is not in the map (scope: ...)", naming the uncovered folder and the call when that is the cause. A path found nowhere is still `FileNotFound`. `list_paths` on a prefix with no mapped files answers `NotInMap` too. `prepare_edit` on such a file answers with `in_map: false` and a `note`. `why_file` says in `note` when the journal is empty or holds nothing for the file.
+- `project_root` is not required by any MCP tool. The schemas stop listing it as required and the description says it defaults to the server's working directory (then `WIKIFIER_PROJECT_ROOT`). A blank or wrong root fails with `ProjectRootError` naming the value and where it came from.
+
+### Added
+- The first reader call builds the map when there is none (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`). A build that cannot run (a missing scope folder) answers `MapUnavailable` with the call to make.
+- `wikifier ready [--json]`: one line `{"tool","version","ready","state","summary","fix"}`. `state` is `ready`, `empty`, `stale` (git's HEAD log is newer than the map) or `damaged` (scope names a missing folder, or the root is a container). It reads the index and top-level folders only (0.17 s on Specula).
+- Hints that name a tool use the harness prefix (`MEM_HARNESS_TOOL_PREFIX`) when `MEM_HARNESS` is set, and never name a tool that `WIKIFIER_DISABLE` / `WIKIFIER_TOOLS` / the AGENTS.md block switched off: they give the command line form instead (`src/hints.rs`).
+- Read-only tools carry `"annotations": {"readOnlyHint": true}` in `tools/list` (`get_dependencies`, `get_dependents`, `get_cycles`, `list_paths`, `why_file`, `search_journal`, `journal`, `get_file_wiki`, `prepare_edit`, `suggest_next_actions`, `issues`, `get_files_needing_attention`, `health`, `validate`, `verify_wikis`, `list_healable_stubs`, `list_core_tools`, `get_current_project_root`, the three map diagnostics).
+- At a merge, `record_changes` takes `since: "<base>..HEAD"` (or `HEAD~1..HEAD`) and `from_commits: true`: every file the range changed is recorded in one call, with the subjects of the commits that touched it as the reason (explicit `reasons` win, then the subjects, then `default`). CLI `record-changes --since A..B --from-commits`. The MCP schema now lists `since`, `from_commits`, `default` and `dry_run`.
+
+### Changed
+- Descriptions in the words an agent uses: `get_dependents` is "Who breaks if I change this file", `why_file` is "Why was this file changed", `record_changes` starts "At a merge, record why these files changed". The recorded `tools/list` fixture changed with them.
+
+### Checked, nothing to fix
+- Worktree overlays against a worktree made by real `git worktree add`, a branch that adds an import and deletes a file: `get_dependents` with `worktree_root` is right for both (`tests/round3.rs`).
+
 ## [Unreleased]
 
 From an A/B run where hooks called `wikifier --target R init`, `record-change FILE WHY` after each edit, and `update-maps` at stop. Each model-side MCP call re-reads the whole context, so calls that report nothing still cost a turn.
