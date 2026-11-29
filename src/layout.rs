@@ -189,6 +189,12 @@ pub(crate) fn has_root_state(root: &Path) -> bool {
     ROOT_MARKERS.iter().any(|name| root.join(name).exists())
 }
 
+/// True when the project has opted in to Wikifier's documents: files in its root, or a
+/// `.wikifier/` folder (`init`, the contained layout). A lookup writes documents only here.
+pub(crate) fn opted_in(root: &Path) -> bool {
+    has_root_state(root) || root.join(STATE_DIR).exists()
+}
+
 /// What `init` should use. An explicit `requested` layout wins for a project with no state
 /// yet. A project that already has root-layout files keeps the root layout: asking it for the
 /// contained layout is an error, because `init` does not move files.

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.7.1] - 2026-11-29
+
+### Fixed
+- A lookup no longer writes into the project. In 5.7.0 the first `get_dependents`, `get_dependencies`, `get_cycles`, `list_paths` or `prepare_edit` in a project that had never used Wikifier built the map and also wrote `library.md`, `file_health.md` and `file_health.json` into the project root (all untracked, from a tool marked `readOnlyHint`). Now such a call writes only the cache in `.wikifier_staging/`. The reply carries one `map_note`: the map was built for lookups only, and `update_maps` (with the harness prefix when `MEM_HARNESS_TOOL_PREFIX` is set) writes the documents. Dependents, dependencies and cycles are the same as after `update_maps`.
+- Opted-in rule: a project is opted in when its root holds `file_health.json`, `file_health.md`, `library.md`, `pending_updates.md`, `map_paths.txt`, `monitored_paths.txt` or `journal/`, or when it has a `.wikifier/` folder. An opted-in project is maintained as before (a lookup that has to refresh a stale map also refreshes its documents). `init`, `update_maps` and their CLI forms always write the documents, and a later `update_maps` on a lookups-only project writes them.
+- `wikifier ready --json`: the summary of a mapped project now says `map built for lookups only` or `documents written`.
+- Checked every tool marked `readOnlyHint` (new test walks all of them, in a project that never used Wikifier and in an opted-in one): none writes outside `.wikifier_staging/`; no mark was removed.
+
+---
+
 ## [5.7.0] - 2026-11-29
 
 From the Specula field report (two days behind Mem-Harness, about 60 agents).

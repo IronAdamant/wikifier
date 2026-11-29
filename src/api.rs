@@ -94,6 +94,22 @@ fn scope_phrase(scope: &Scope) -> String {
     }
 }
 
+thread_local! {
+    static LOOKUP_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn note_lookup_only() {
+    LOOKUP_ONLY.with(|c| c.set(true));
+}
+
+/// The one-line reply field for a call that built the map for lookups only.
+pub fn lookup_only_note() -> String {
+    format!(
+        "Map built for lookups only; no documents written. {} writes library.md and file_health.",
+        crate::hints::name("update_maps", "wikifier update-maps")
+    )
+}
+
 /// C5: a reader asked for the map and there is none. Build it now (about 800 files take
 /// seconds) instead of answering from nothing. A build that cannot run, or finds no
 /// files, is an error-shaped answer that names the cause and the next call.
@@ -102,7 +118,7 @@ fn ensure_map(root: &Path) -> Result<(), Json> {
     if !cache::all_paths(root).is_empty() {
         return Ok(());
     }
-    let built = update_maps_run(
+    let built = update_maps_lookup(
         root,
         &MapRun {
             full: false,
@@ -186,7 +202,7 @@ fn unknown_file(root: &Path, rel: &str, strict: bool) -> Option<Json> {
     // A source file inside the scope that the map has not seen yet (new, or the map is
     // behind): bring the map up to date once, then look again.
     if on_disk && scope::is_source(Path::new(rel)) && scope::in_scope(&scope::detect(root), rel) {
-        let _ = update_maps_run(
+        let _ = update_maps_lookup(
             root,
             &MapRun {
                 full: false,
@@ -425,14 +441,25 @@ pub fn update_maps_opts(root: &Path, full: bool, quiet: bool) -> Json {
 }
 
 pub fn update_maps_run(root: &Path, run: &MapRun) -> Json {
-    update_maps_inner(root, run, None)
+    update_maps_inner(root, run, None, false)
+}
+
+/// The map build a reader starts on first use or to catch up: the same build, but in a
+/// project that has no Wikifier documents it writes the cache only (see [`layout::opted_in`]).
+fn update_maps_lookup(root: &Path, run: &MapRun) -> Json {
+    update_maps_inner(root, run, None, true)
 }
 
 /// `only`: parse just these files (when they are in scope and new or changed). The walk
 /// still runs, so their imports resolve against every scoped file and deleted files leave
 /// the map, but no other file is hashed or parsed. `record_change` uses this to put a new
 /// file in the map without a separate `update-maps`.
-fn update_maps_inner(root: &Path, run: &MapRun, only: Option<&BTreeSet<String>>) -> Json {
+fn update_maps_inner(
+    root: &Path,
+    run: &MapRun,
+    only: Option<&BTreeSet<String>>,
+    lookup: bool,
+) -> Json {
     let _lock = match lock_or_fail(root) {
         Ok(lock) => lock,
         Err(err) => return err,
@@ -691,11 +718,21 @@ fn update_maps_inner(root: &Path, run: &MapRun, only: Option<&BTreeSet<String>>)
     if let Err(err) = export_sigs.save(root) {
         warnings.push(format!("rust export signatures: {err}"));
     }
-    let _ = seed_health_from_map(root);
+    // A lookup that builds the map in a project with no Wikifier documents keeps to the
+    // cache: it writes no `file_health.*` and no `library.md` (5.7.1).
+    let documents = !lookup || crate::layout::opted_in(root);
+    if lookup && !documents {
+        note_lookup_only();
+    }
+    if documents {
+        let _ = seed_health_from_map(root);
+    }
     // A worktree overlay builds library.md and the folder cards only when something asks
     // for them (session_bootstrap), then keeps them current when an edge changes. Writing
     // them on every overlay refresh cost 1.5 s on a large Rust workspace.
-    let write_maps = if crate::worktree::is_overlay(root) {
+    let write_maps = if !documents {
+        false
+    } else if crate::worktree::is_overlay(root) {
         (parsed > 0 || !stale.is_empty()) && artifacts::folder_card(root, "").is_some()
     } else {
         cache_changed || !crate::maps_out::current(root)
@@ -797,7 +834,7 @@ fn map_recorded(root: &Path, rels: &[String]) -> (Vec<(String, &'static str)>, O
         max_files: None,
         stream: false,
     };
-    let reply = update_maps_inner(root, &run, Some(&sources));
+    let reply = update_maps_inner(root, &run, Some(&sources), false);
     if reply.get("success").and_then(|v| v.as_bool()) != Some(true) {
         let err = reply
             .get("error")
@@ -4276,13 +4313,20 @@ pub fn dispatch(
     positional: &[String],
     flags: &BTreeMap<String, String>,
 ) -> Json {
-    match crate::worktree::target(root, name, flags) {
+    LOOKUP_ONLY.with(|c| c.set(false));
+    let mut reply = match crate::worktree::target(root, name, flags) {
         crate::worktree::Target::Main => dispatch_main(name, root, positional, flags),
         crate::worktree::Target::Tree { main, tree } => {
             crate::worktree::run(name, &main, &tree, positional, flags)
         }
         crate::worktree::Target::Fail(err) => err,
+    };
+    if LOOKUP_ONLY.with(|c| c.replace(false))
+        && reply.get("success").and_then(|v| v.as_bool()) == Some(true)
+    {
+        reply.insert("map_note", Json::String(lookup_only_note()));
     }
+    reply
 }
 
 pub(crate) fn dispatch_main(
