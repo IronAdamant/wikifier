@@ -1,4 +1,4 @@
-//! Read Python 4.7 health, journal, pending, and path-list files as they are.
+//! Read health, journal, pending, and path-list files written by earlier releases as they are.
 
 use std::fs;
 use std::path::{Path, PathBuf};

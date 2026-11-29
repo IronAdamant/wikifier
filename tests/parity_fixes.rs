@@ -1,4 +1,4 @@
-//! Parity with the Python 4.7 package: wiki lookup, symbols, daemon, init, flags.
+//! Wiki lookup, symbols, daemon, init, flags: the answers this tool has always given.
 
 use std::fs;
 use std::path::PathBuf;

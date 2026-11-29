@@ -1,4 +1,4 @@
-//! `wikifier` CLI. Global `--target` / `--project-root` match the Python launcher.
+//! `wikifier` CLI. Global `--target` / `--project-root` match the `wikifier.sh` launcher.
 
 use std::collections::BTreeMap;
 use std::env;

@@ -1,5 +1,5 @@
 //! Where a source file's wiki lives.
-//! Sibling `<file>.wiki.md` wins, then the same fallbacks the Python package used.
+//! Sibling `<file>.wiki.md` wins, then the same fallbacks every earlier release used.
 
 use std::path::{Path, PathBuf};
 

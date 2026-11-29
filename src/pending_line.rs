@@ -1,5 +1,5 @@
 //! Pending-update bullets.
-//! New lines use the Python shape `- path: message`.
+//! New lines use the shape `- path: message`.
 //! Readers still accept the older `- path — message` lines.
 
 /// File path of a pending bullet, if `line` is an item.
