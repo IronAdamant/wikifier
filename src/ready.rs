@@ -47,8 +47,13 @@ pub fn ready(root: &Path) -> Json {
     } else {
         let edges = crate::cache::edges(root).len();
         let mut summary = format!(
-            "{} files mapped, {edges} edges; scope: {}",
+            "{} files mapped, {edges} edges, {}; scope: {}",
             paths.len(),
+            if crate::layout::opted_in(root) {
+                "documents written"
+            } else {
+                "map built for lookups only"
+            },
             scope_text(&sc)
         );
         let mut fix = None;

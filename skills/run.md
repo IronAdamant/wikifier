@@ -1,6 +1,6 @@
 # Wikifier Agent Protocol v0.7
 
-**Package 5.7.0** (live version: `wikifier --version`, from `Cargo.toml`) · **Status:** active, supersedes v0.6 · **Scope:** agent-to-agent codebase wiki for token-efficient lookup. Not a human docs product, not an issue tracker.
+**Package 5.7.1** (live version: `wikifier --version`, from `Cargo.toml`) · **Status:** active, supersedes v0.6 · **Scope:** agent-to-agent codebase wiki for token-efficient lookup. Not a human docs product, not an issue tracker.
 
 This file is the contract for any agent operating Wikifier. Part 1 is all you need day to day; Part 2 is reference. In the Wikifier repository, `AGENTS.md` is the entry point and points here.
 
@@ -67,7 +67,7 @@ wikifier: tools core
 ### Paste into new sessions
 
 ```
-You are operating inside a Wikifier-managed codebase (Agent Protocol v0.7, package 5.7.0).
+You are operating inside a Wikifier-managed codebase (Agent Protocol v0.7, package 5.7.1).
 It is an agent-to-agent wiki: look things up (health, file wikis, deps) instead of re-reading sources.
 
 SELECTIVE WORK: only update 🔴 Red and actionable 🟡 Yellow files; never re-wiki 🟢 Green files;
@@ -246,4 +246,5 @@ wikifier --target /abs/project mark-green src/api/client.py "Wiki reflects the n
 
 `init` copies only `index.html`. Run `wikifier serve` and open `http://localhost:8787/index.html` (browsers block `file://` fetches). It is a read-only view of the same artifacts; `diagnostics.html` is maintainer-only and stays in the Wikifier repo. `wikifier serve` also answers read-only JSON at `/__wikifier/api/*` (`file`, `dependencies`, `dependents`, `cycles`, `journal`, `bootstrap`, `diagnostics`).
 
+- 5.7.1: a reader that builds the map on first use writes only `.wikifier_staging/` unless the project already has Wikifier documents in its root (or `.wikifier/`); the reply's `map_note` says so and names `update_maps`, which writes `library.md` and `file_health.*`.
 - Round 3 (5.7.0): `wikifier ready [--json]` prints one readiness line (`ready`, `empty`, `stale`, `damaged`) with the call that fixes it. A reader (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`) builds the map when there is none, and answers `NotInMap` ("not in the map (scope: ...)") for a path the map does not hold. `update_maps` lists `scope.uncovered` (source folders outside `map_paths.txt`) and takes `add_uncovered: true` / `--add-uncovered`. `record_changes` takes `since: "A..B"` and `from_commits: true` (CLI `--since A..B --from-commits`) to record a merge with the commits' subjects as reasons. Read-only tools carry `readOnlyHint` in `tools/list`.

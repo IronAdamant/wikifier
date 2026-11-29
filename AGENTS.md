@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Entry point for any coding agent working in this repository, or using Wikifier on another tree. The day-to-day contract is `skills/run.md` (Agent Protocol v0.7, package 5.7.0). Read that file before substantive work. This file says what is live, what is history, and which rules are easy to miss.
+Entry point for any coding agent working in this repository, or using Wikifier on another tree. The day-to-day contract is `skills/run.md` (Agent Protocol v0.7, package 5.7.1). Read that file before substantive work. This file says what is live, what is history, and which rules are easy to miss.
 
 ## What this program is
 
@@ -99,3 +99,7 @@ A checkout can still contain a gitignored `wikifier/` tree, `build/`, `dist/`, a
 `cargo test`. Parser changes keep `accuracy_fixtures_match_frozen_edges` green. After source edits here, also run `wikifier check-changes` and `wikifier health --summary`.
 
 This repo currently has Initial-stub Yellow rows for mapped files that have no wiki yet (`src/jsonutil.rs`, `src/proc.rs`, `src/scope.rs`, `src/sha256.rs`, `src/timeutil.rs`, and several `tests/*.rs`). Wiki one of those only when you edit it.
+
+## Lookups write nothing in the project (5.7.1)
+
+A read tool that builds the map on first use writes only `.wikifier_staging/` in a project with no Wikifier documents (opted in = `file_health.*`, `library.md`, `pending_updates.md`, `map_paths.txt`, `monitored_paths.txt`, `journal/` or `.wikifier/` in the root). `update_maps` and `init` write the documents. Every `readOnlyHint` tool is walked by `tests/lookup_writes_nothing.rs`; a new one must pass it.
