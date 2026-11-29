@@ -56,7 +56,7 @@ wikifier mcp                           # MCP server on stdio
 
 ## Architecture
 
-Pipeline: **scan → parse → resolve → cache → health → artifacts**, implemented in Rust under `src/` (version in `Cargo.toml`, currently **5.7.1**). The Python package is no longer in this repository. `pip install wikifier` still installs Python 4.7. CLI (`src/main.rs`) and MCP (`src/mcp.rs`) both call `src/api.rs`. Every function returns a JSON object with `success`. Operational failures return `{"success": false, "error", "error_type"}`.
+Pipeline: **scan → parse → resolve → cache → health → artifacts**, implemented in Rust under `src/` (version in `Cargo.toml`, currently **5.7.1**). Older Python releases still on PyPI are frozen, unsupported and not part of this repository. CLI (`src/main.rs`) and MCP (`src/mcp.rs`) both call `src/api.rs`. Every function returns a JSON object with `success`. Operational failures return `{"success": false, "error", "error_type"}`.
 
 - `src/api.rs` — the library surface: `session_bootstrap`, `check_changes`, `prepare_edit`, `suggest_next_actions`, `record_change`, `record_changes`, `record_deletion`, `mark_green`, `verify_wikis`, `update_maps` / `update_maps_run`, `dependency_report`, `load_dependents`, `cycles`, `init_project`, `serve_loop`, `monitor_loop`, `daemon_ctl`. `check_changes` watches mapped files, Green files, and `monitored_paths.txt`. `record_changes` reads `git status` (git is optional).
 - `src/worktree.rs` — `worktree_root` / `--worktree`: read tools answer for a git worktree from main's map plus an overlay of its changed files in main's `.wikifier_staging/overlays/<hash>/`. While a call runs the tree is registered, and `staging`, `state`, `state_write` and `baselines` route that root's paths (unregistered roots keep the plain paths). Writers refuse a worktree; main's state is never written.
@@ -86,5 +86,5 @@ Adding a language means a scan in `src/parse.rs` with the same edge shape, a fro
 - `skills/run.md` — the agent protocol (primary contract for any LLM operating Wikifier)
 - `docs/spec.md` — original requirements, then the living Core Principles
 - `Findings/` — dogfood evidence (`README.md` index; superseded plans in `Findings/archive/`). Historical. Do not treat it as the current design.
-- `Findings/archive/SIMPLIFICATION_PLAN_AND_LOG.md`, `Findings/archive/MODULARIZATION_PLAN.md` — Python-era logs. Do not implement them.
+- `Findings/archive/SIMPLIFICATION_PLAN_AND_LOG.md`, `Findings/archive/MODULARIZATION_PLAN.md` — Records from before the Rust program. Do not implement them.
 - `file_health.md`, `pending_updates.md`, `journal/`, `library.md` — this repo's own live wiki state (dogfood)

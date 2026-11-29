@@ -6,7 +6,7 @@ Entry point for any coding agent working in this repository, or using Wikifier o
 
 Wikifier is a zero-dependency, agent-to-agent codebase wiki. Agents look up a health matrix, a dependency map, and short per-file wikis instead of re-reading full sources. The human dashboard (`index.html`) is a read-only view of the same artifacts.
 
-The program is the std-only Rust binary under `src/`. Version is `Cargo.toml` (`wikifier --version`). `wikifier.sh`, `wikifier.ps1`, and `wikifier.bat` only exec that binary. MCP is `wikifier mcp` in the same binary. `.mcp.json` launches `wikifier` with args `["mcp"]`. `pip install wikifier` and `python -m wikifier` are the archived Python 4.7 package.
+The program is the std-only Rust binary under `src/`. Version is `Cargo.toml` (`wikifier --version`). `wikifier.sh`, `wikifier.ps1`, and `wikifier.bat` only exec that binary. MCP is `wikifier mcp` in the same binary. `.mcp.json` launches `wikifier` with args `["mcp"]`. Older Python releases on PyPI are frozen, unsupported and not part of this repository.
 
 `src/main.rs` and `src/mcp.rs` both call `src/api.rs`. Every call returns JSON with `success`. An operational failure is `{"success": false, "error", "error_type"}`.
 
@@ -26,7 +26,7 @@ Many files: `wikifier record-changes -r "path/or/glob=why" --only <your files> -
 
 Working in a git worktree: pass `worktree_root` (CLI `--worktree`) to read tools, and the answer describes your tree, not main. Writers refuse a worktree; record changes on main after the merge.
 
-Prefer the CLI when the connected MCP server is still `python3 -m wikifier.mcp.server` or `wikifier-mcp`. Those entry points belong to the archived package and the handshake fails. Pass `project_root=` only for a tree that is not the server's cwd; it is optional otherwise.
+If the connected MCP server is still `python3 -m wikifier.mcp.server` or `wikifier-mcp`, it is a frozen older release and its handshake fails: use the CLI, and reconfigure the client to `wikifier mcp`. Pass `project_root=` only for a tree that is not the server's cwd; it is optional otherwise.
 
 ## Choosing groups
 
@@ -83,7 +83,7 @@ wikifier: tools core
 
 ## History, leave it
 
-These files still describe the deleted Python package. They are records. Do not implement them, and do not rewrite them to sound current.
+These files describe earlier work, before the Rust program. They are records. Do not implement them, and do not rewrite them to sound current.
 
 - `Findings/archive/MODULARIZATION_PLAN.md`
 - `Findings/archive/SIMPLIFICATION_PLAN_AND_LOG.md`

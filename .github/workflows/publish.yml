@@ -208,7 +208,7 @@ jobs:
           ./target/release/wikifier --version
           ```
 
-          `pip install wikifier` still installs the old Python 4.7 package.
+          Older Python releases of wikifier on PyPI are frozen and unsupported; they are not part of this repository.
 
           The change list is in CHANGELOG.md. Measured startup, `update-maps`, and session commands are in the README Benchmarks section.
           EOF

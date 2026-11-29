@@ -1,5 +1,4 @@
-//! Accuracy fixtures formerly checked against the Python 4.7 parser.
-//! The expected edges are the frozen oracle. The suite no longer runs Python.
+//! Accuracy fixtures with frozen expected edges. The expected edges are the recorded answers; a change to one needs a deliberate, documented behaviour change.
 
 use std::collections::BTreeSet;
 use std::fs;

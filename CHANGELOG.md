@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [Unreleased]
+
+### Removed
+
+- The Python 4.7 comparison is gone. `scripts/benchmark_parity.sh` (it unpacked and ran the old package from git history) is deleted. The README Benchmarks section and `scripts/benchmark_results.md` now show the recorded Rust numbers only.
+- The release notes no longer mention `pip install wikifier`. README, AGENTS.md and CLAUDE.md say the older Python releases on PyPI are frozen, unsupported and not part of this repository.
+- Source and test comments no longer define behaviour by the Python package. The frozen accuracy edges in `tests/parity.rs` are the reference.
+
+### Added
+
+- `tests/no_legacy.rs`: fails if a workflow, script or test sets up or starts Python for the old implementation, or names its benchmark commit. It also holds a fixed speed floor (startup, cold and warm `update-maps`, `check-changes` on a small tree) that starts only the Rust binary.
+
+---
+
 
 ## [5.7.1] - 2026-11-29
 

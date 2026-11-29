@@ -1,5 +1,5 @@
 //! Cache lookups must not need every payload. One-file updates must not rewrite the others.
-//! Health and journal files in the Python 4.7 shape are readable without a migration rewrite.
+//! Health and journal files written by earlier releases are readable without a migration rewrite.
 
 use std::fs;
 use std::path::PathBuf;
