@@ -1,0 +1,197 @@
+//! Is the map behind the last commit, and does that change an answer?
+//!
+//! `update_maps` records the commit it saw (`head` in `incremental_status.json`). A reader
+//! compares that with git's HEAD now. Equal: nothing to do. Different: one `git diff
+//! --name-only` between the two says whether any file the map is made from changed (a source
+//! file in the scope, or a file that decides what the scope or the resolver sees). Commits
+//! that touched only documents, tests outside the scope or other folders leave the map as it
+//! was, so they do not make it "behind". Without git, or when git cannot say, the older
+//! rule applies: the HEAD log is newer than the map.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+use crate::scope::{self, Scope};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The map matches git's HEAD, or there is no git to compare with.
+    Current,
+    /// HEAD moved, but no commit since the map touched a file it is made from. Carries the
+    /// new HEAD, which a reader may record so the next check costs nothing.
+    Unchanged(String),
+    /// A commit since the map changed something the map is made from.
+    Behind,
+}
+
+/// The commit `root`'s checkout is on, read from `.git` without running git. `None` for a
+/// directory that is not a git checkout (a worktree's `.git` is a file), a repository format
+/// this reader does not know, or a branch that has no commit yet.
+pub fn head_sha(root: &Path) -> Option<String> {
+    let dir = root.join(".git");
+    if !dir.is_dir() {
+        return None;
+    }
+    let head = fs::read_to_string(dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    let sha = match head.strip_prefix("ref:") {
+        None => head.to_string(),
+        Some(name) => {
+            let name = name.trim();
+            match fs::read_to_string(dir.join(name)) {
+                Ok(text) => text.trim().to_string(),
+                Err(_) => packed_ref(&dir, name)?,
+            }
+        }
+    };
+    (sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+}
+
+fn packed_ref(git_dir: &Path, name: &str) -> Option<String> {
+    let text = fs::read_to_string(git_dir.join("packed-refs")).ok()?;
+    text.lines().find_map(|line| {
+        let (sha, found) = line.split_once(' ')?;
+        (found == name && !line.starts_with(['#', '^'])).then(|| sha.to_string())
+    })
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Files that differ between two commits, `/`-separated, deletions and both sides of a
+/// rename included. `None` when git cannot answer (not installed, commit gone).
+fn changed_paths(root: &Path, then: &str, now: &str) -> Option<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--name-only", "--no-renames", "-z", then, now, "--"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// True when a change to `rel` can change the map: a source file in the scope, or a file
+/// that settles the scope, the excludes or how imports resolve.
+fn touches_map(scope: &Scope, rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let setting = matches!(
+        name,
+        "Cargo.toml"
+            | "package.json"
+            | "jsconfig.json"
+            | "map_paths.txt"
+            | "exclude_patterns.txt"
+            | "monitored_paths.txt"
+    ) || (name.starts_with("tsconfig") && name.ends_with(".json"));
+    if setting
+        && (!rel.contains('/') || rel.starts_with(".wikifier/") || scope::in_scope(scope, rel))
+    {
+        return true;
+    }
+    scope::is_source(Path::new(rel)) && scope::in_scope(scope, rel)
+}
+
+/// Where the map stands against git. Two small reads when HEAD has not moved. `scope` is
+/// the caller's, when it already has one; otherwise it is read only if a diff is needed.
+pub fn check(root: &Path, scope: Option<&Scope>) -> Verdict {
+    if !root.join(".git").is_dir() {
+        return Verdict::Current;
+    }
+    let status = crate::worktree::staging(root).join("incremental_status.json");
+    let Some(built) = mtime(&status) else {
+        return Verdict::Current;
+    };
+    let stored = crate::maps_out::read_status(root)
+        .get("head")
+        .and_then(|h| h.as_str())
+        .map(str::to_string);
+    let (Some(then), Some(now)) = (stored, head_sha(root)) else {
+        // No recorded commit (a map built by an older version) or no readable HEAD.
+        let log = mtime(&root.join(".git").join("logs").join("HEAD"));
+        return match log {
+            Some(log) if log > built => Verdict::Behind,
+            _ => Verdict::Current,
+        };
+    };
+    if then == now {
+        return Verdict::Current;
+    }
+    let Some(paths) = changed_paths(root, &then, &now) else {
+        return Verdict::Behind;
+    };
+    let owned;
+    let scope = match scope {
+        Some(scope) => scope,
+        None => {
+            owned = scope::detect(root);
+            &owned
+        }
+    };
+    if paths.iter().any(|path| touches_map(scope, path)) {
+        Verdict::Behind
+    } else {
+        Verdict::Unchanged(now)
+    }
+}
+
+/// Record that the map is right for `head` (see [`Verdict::Unchanged`]).
+pub fn record_head(root: &Path, head: &str) {
+    let mut status = crate::maps_out::read_status(root);
+    status.insert("head", crate::jsonutil::Json::String(head.to_string()));
+    let _ = crate::maps_out::write_status(root, &status);
+}
+
+/// The tools whose answer comes from the map (or from the files the map lists) and so need
+/// it current. Names as the CLI and MCP give them.
+pub fn reads_map(tool: &str) -> bool {
+    matches!(
+        tool,
+        "session-bootstrap"
+            | "bootstrap"
+            | "session-start"
+            | "session_bootstrap"
+            | "get_project_status"
+            | "suggest-next"
+            | "suggest"
+            | "suggest-next-actions"
+            | "suggest_next_actions"
+            | "issues"
+            | "get_files_needing_attention"
+            | "prepare-edit"
+            | "prepare_edit"
+            | "lookup"
+            | "preflight"
+            | "dependencies"
+            | "deps"
+            | "get_dependencies"
+            | "dependents"
+            | "importers"
+            | "get_dependents"
+            | "list-paths"
+            | "list_paths"
+            | "cycles"
+            | "get_cycles"
+            | "get_file_wiki"
+            | "check-changes"
+            | "check_changes"
+            | "health"
+            | "validate"
+            | "get_resolution_diagnostics"
+            | "get_barrel_reports"
+            | "get_incremental_status"
+    )
+}

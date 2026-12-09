@@ -9,6 +9,7 @@ mod cycle_report;
 mod daemon_svc;
 mod drift;
 mod export_sigs;
+mod fresh;
 mod git_index;
 pub mod hints;
 pub mod jsonutil;

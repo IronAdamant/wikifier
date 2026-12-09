@@ -7,3 +7,5 @@ Public modules are `api`, `artifacts`, `cache`, `jsonutil`, `maps_out`, `mcp`, `
 5.5.0: adds the private `worktree` module.
 
 5.6.0: adds the private `export_sigs` module (Rust export entries between map runs).
+
+Unreleased: adds the private `fresh` module (is the map behind the last commit, and which tools read the map).

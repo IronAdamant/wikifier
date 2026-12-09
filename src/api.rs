@@ -96,6 +96,52 @@ fn scope_phrase(scope: &Scope) -> String {
 
 thread_local! {
     static LOOKUP_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFRESHED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A reader that answers from the map brings it up to date first when a commit changed a
+/// file the map is made from (see `fresh::check`). Incremental: files whose size and mtime
+/// match are skipped, so a few changed files cost a walk plus their parse. The reply says
+/// it happened and how long it took (`map_refreshed`); a refresh that fails says so and
+/// the answer comes from the map as it was.
+fn refresh_if_behind(root: &Path) {
+    match crate::fresh::check(root, None) {
+        crate::fresh::Verdict::Current => {}
+        crate::fresh::Verdict::Unchanged(head) => crate::fresh::record_head(root, &head),
+        crate::fresh::Verdict::Behind => {
+            let started = std::time::Instant::now();
+            let built = update_maps_lookup(
+                root,
+                &MapRun {
+                    full: false,
+                    quiet: true,
+                    directory: None,
+                    max_files: None,
+                    stream: false,
+                },
+            );
+            let note = if built.get("success").and_then(|s| s.as_bool()) == Some(true) {
+                let parsed = match built.get("files_parsed") {
+                    Some(Json::Int(n)) => *n,
+                    _ => 0,
+                };
+                format!(
+                    "The map was behind the last commit; refreshed it in {} ms ({parsed} files parsed).",
+                    started.elapsed().as_millis()
+                )
+            } else {
+                let why = built
+                    .get("error")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("the build failed");
+                format!(
+                    "The map is behind the last commit and refreshing it failed: {why}. This answer may be out of date; to retry call {}.",
+                    crate::hints::call("update_maps", "", "wikifier update-maps")
+                )
+            };
+            REFRESHED.with(|c| *c.borrow_mut() = Some(note));
+        }
+    }
 }
 
 fn note_lookup_only() {
@@ -466,6 +512,8 @@ fn update_maps_inner(
     };
     let full = run.full;
     let quiet = run.quiet;
+    // Read before the walk: a commit that lands during it must not be counted as seen.
+    let head_at_start = crate::fresh::head_sha(root);
     let mut scope = scope::detect(root);
     if scope.container {
         return ok(vec![
@@ -743,7 +791,7 @@ fn update_maps_inner(
         }
     }
     let map_complete = files_remaining_dirty == 0;
-    let status = Json::obj(vec![
+    let mut status = Json::obj(vec![
         ("map_complete", Json::Bool(map_complete)),
         ("files_remaining_dirty", Json::Int(files_remaining_dirty)),
         ("files_parsed", Json::Int(parsed)),
@@ -754,6 +802,20 @@ fn update_maps_inner(
         ),
         ("parser", Json::String("regex+reexport".into())),
     ]);
+    // The commit the whole map matches. A run limited to one folder or a file budget does not
+    // move it: the older commit stays, so the next reader finishes the job.
+    let complete_run = run.directory.is_none() && map_complete;
+    let head = if complete_run {
+        head_at_start
+    } else {
+        crate::maps_out::read_status(root)
+            .get("head")
+            .and_then(|h| h.as_str())
+            .map(str::to_string)
+    };
+    if let Some(head) = head {
+        status.insert("head", Json::String(head));
+    }
     // A one-file run says nothing about the rest of the map, so it keeps the last status.
     if only.is_none() {
         if let Err(err) = crate::maps_out::write_status(root, &status) {
@@ -2305,7 +2367,10 @@ pub fn validate(root: &Path) -> Json {
     } else if !drift.is_empty() {
         fail(
             "StaleMap",
-            "cached hashes do not match file bytes; run update-maps --full",
+            format!(
+                "cached hashes do not match file bytes (size and mtime did not change, so a refresh skips them); run {}",
+                hints::call("update_maps", "{\"full\":true}", "wikifier update-maps --full")
+            ),
         )
     } else {
         ok(vec![])
@@ -4314,6 +4379,7 @@ pub fn dispatch(
     flags: &BTreeMap<String, String>,
 ) -> Json {
     LOOKUP_ONLY.with(|c| c.set(false));
+    REFRESHED.with(|c| *c.borrow_mut() = None);
     let mut reply = match crate::worktree::target(root, name, flags) {
         crate::worktree::Target::Main => dispatch_main(name, root, positional, flags),
         crate::worktree::Target::Tree { main, tree } => {
@@ -4325,6 +4391,11 @@ pub fn dispatch(
         && reply.get("success").and_then(|v| v.as_bool()) == Some(true)
     {
         reply.insert("map_note", Json::String(lookup_only_note()));
+    }
+    if let Some(note) = REFRESHED.with(|c| c.borrow_mut().take()) {
+        if reply.get("success").and_then(|v| v.as_bool()) == Some(true) {
+            reply.insert("map_refreshed", Json::String(note));
+        }
     }
     reply
 }
@@ -4345,6 +4416,9 @@ pub(crate) fn dispatch_main(
     } else {
         flags.get("reason").cloned().unwrap_or_default()
     };
+    if crate::fresh::reads_map(name) {
+        refresh_if_behind(root);
+    }
     match name {
         "check-changes" | "check_changes" => check_changes(root),
         "record-change" | "record_change" => record_change_opts(
