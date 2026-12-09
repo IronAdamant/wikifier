@@ -19,3 +19,5 @@ Public names: `Cap`, `parse`, `from_flags`, `max`, `MapRun`, `VERSION`, `MCP_TOO
 For a worktree, `check_changes` skips files `crate::worktree::BaseView` reports unchanged from main (main's row stands), and `update_maps_run` writes the overlay's map artifacts only when they exist and an edge changed.
 
 5.6.0: `update_maps_run` calls `reparse_reexport_importers` after the first parse: when a parsed Rust file's export entries changed (`export_sigs`), the files that name a changed entry are parsed in the same run and counted in `files_parsed`. `modularity_summary` adds `hint` when there are more than `drift::LISTED` alerts; it names `modularity_max_lines` / `modularity_max_fan_in`, their current values and variables, for each kind that alerts.
+
+Unreleased: `dispatch_main` calls `refresh_if_behind` before any tool listed in `fresh::reads_map`; a refresh runs the lookup-mode `update_maps` and `dispatch` adds its one-line note to the reply as `map_refreshed`. `update_maps` stores the commit it saw as `head` in the status file (not when limited to a folder or a file budget).

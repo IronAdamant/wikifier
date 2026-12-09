@@ -20,7 +20,7 @@ On this repo, or on any Wikifier-managed tree:
 4. After the edit: `wikifier record-change "<file>" "<why>"`. Include a short subid in the reason.
 5. Refresh that file's `<file>.wiki.md` only.
 6. `wikifier mark-green "<file>" "<why>"`.
-7. `wikifier update-maps` only when imports or structure changed.
+7. `wikifier update-maps` only for a change no commit or `record-change` has seen (a new scope, uncommitted import edits). A map that is behind the last commit needs no call: the next lookup refreshes it.
 
 Many files: `wikifier record-changes -r "path/or/glob=why" --only <your files> --green`.
 
@@ -103,3 +103,7 @@ This repo currently has Initial-stub Yellow rows for mapped files that have no w
 ## Lookups write nothing in the project (5.7.1)
 
 A read tool that builds the map on first use writes only `.wikifier_staging/` in a project with no Wikifier documents (opted in = `file_health.*`, `library.md`, `pending_updates.md`, `map_paths.txt`, `monitored_paths.txt`, `journal/` or `.wikifier/` in the root). `update_maps` and `init` write the documents. Every `readOnlyHint` tool is walked by `tests/lookup_writes_nothing.rs`; a new one must pass it.
+
+## A stale map heals itself (unreleased)
+
+Every reading tool (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`, `get_file_wiki`, `check_changes`, `health`, `validate`, `session_bootstrap`, `suggest_next_actions`, `get_resolution_diagnostics`, `get_barrel_reports`, `get_incremental_status`) refreshes a map that is behind the last commit before it answers (`src/fresh.rs`), writes only what a lookup may write, and adds `map_refreshed` (what happened and how long it took). `ready --json` says `ready` for such a map. Do not advise an agent to run `update_maps` for a map that is only behind a commit; a new tool that answers from the map goes into `fresh::reads_map` (`src/fresh.rs`).

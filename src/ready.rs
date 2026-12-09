@@ -1,15 +1,21 @@
 //! `wikifier ready --json`: one line saying whether the map can answer, for the harness and
-//! for an agent that wants to know before it asks. It reads counters and one or two file
-//! times; it walks no source tree beyond the top-level folders.
+//! for an agent that wants to know before it asks. It reads counters, one small status file
+//! and git's HEAD; it walks no source tree beyond the top-level folders. A map that is behind
+//! the last commit is ready: every reading tool brings it up to date before it answers, so
+//! nothing has to be done by hand (`fresh.rs`).
 
 use std::path::Path;
-use std::time::SystemTime;
 
 use crate::api::VERSION;
+use crate::fresh::{self, Verdict};
 use crate::jsonutil::Json;
 use crate::scope;
 
-/// The readiness answer for `root`. `state` is `ready`, `empty`, `stale` or `damaged`.
+/// The most characters a summary may take. Longer clauses are dropped, never cut.
+const SUMMARY_CAP: usize = 158;
+
+/// The readiness answer for `root`. `state` is `ready`, `empty` or `damaged`. A map that is
+/// behind a commit is `ready` and says that the next lookup refreshes it.
 pub fn ready(root: &Path) -> Json {
     // The disabled set decides which tools the fix may name (C3).
     let _ = crate::mcp::configure();
@@ -17,79 +23,91 @@ pub fn ready(root: &Path) -> Json {
     let sc = scope::detect(root);
     let paths = crate::cache::all_paths(root);
     let (state, summary, fix): (&str, String, Option<String>) = if sc.container {
+        let long = format!(
+            "{} looks like a container of {} projects, not one project",
+            root.display(),
+            sc.child_count
+        );
+        let short = format!(
+            "this folder looks like a container of {} projects, not one project",
+            sc.child_count
+        );
         (
             "damaged",
-            format!(
-                "{} looks like a container of {} projects, not one project",
-                root.display(),
-                sc.child_count
-            ),
+            if long.len() <= SUMMARY_CAP {
+                long
+            } else {
+                short
+            },
             Some("start the server in one project folder".to_string()),
         )
     } else if !sc.missing_dirs.is_empty() {
         (
             "damaged",
-            format!(
-                "map_paths.txt names folders that do not exist: {}",
-                sc.missing_dirs.join(", ")
+            list_clause(
+                "map_paths.txt names folders that do not exist: ",
+                &sc.missing_dirs,
+                SUMMARY_CAP,
             ),
             Some("edit map_paths.txt (one existing folder per line)".to_string()),
         )
     } else if paths.is_empty() {
         (
             "empty",
-            format!(
-                "no map yet (scope: {}); the first dependents, dependencies, cycles or list_paths call builds it",
-                scope_text(&sc)
-            ),
+            fit(vec![
+                (
+                    0,
+                    "no map yet; the first dependents, dependencies, cycles or list_paths call builds it"
+                        .to_string(),
+                ),
+                (1, format!("scope: {}", scope_text(&sc))),
+            ]),
             Some(update),
         )
     } else {
         let edges = crate::cache::edges(root).len();
-        let mut summary = format!(
-            "{} files mapped, {edges} edges, {}; scope: {}",
-            paths.len(),
-            if crate::layout::opted_in(root) {
-                "documents written"
-            } else {
-                "map built for lookups only"
-            },
-            scope_text(&sc)
-        );
+        let counts = format!("{} files mapped, {edges} edges", paths.len());
+        let behind = matches!(fresh::check(root, Some(&sc)), Verdict::Behind);
+        let behind_text = "behind the last commit, the next lookup refreshes it".to_string();
         let mut fix = None;
-        let mut state = "ready";
+        let mut clauses = vec![(0, counts.clone())];
+        if behind {
+            clauses.push((1, behind_text.clone()));
+        }
         if !sc.uncovered.is_empty() {
-            let list = sc
+            let list: Vec<String> = sc
                 .uncovered
                 .iter()
                 .map(|(d, n)| format!("{d}/ ({n} files)"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            summary.push_str(&format!("; outside the scope: {list}"));
+                .collect();
+            // What is left of the line once the clauses that must stay are in.
+            let fixed = counts.len() + if behind { behind_text.len() + 2 } else { 0 } + 2;
+            clauses.push((
+                2,
+                list_clause(
+                    "outside the scope: ",
+                    &list,
+                    SUMMARY_CAP.saturating_sub(fixed),
+                ),
+            ));
             fix = Some(crate::hints::call(
                 "update_maps",
                 "{\"add_uncovered\":true}",
                 "wikifier update-maps --add-uncovered",
             ));
         }
-        if behind_head(root) {
-            state = "stale";
-            summary.push_str("; the map is older than the last commit or checkout");
-            if fix.is_none() {
-                fix = Some(update);
+        clauses.push((
+            3,
+            if crate::layout::opted_in(root) {
+                "documents written"
+            } else {
+                "map built for lookups only"
             }
-        }
-        (state, summary, fix)
+            .to_string(),
+        ));
+        clauses.push((4, format!("scope: {}", scope_text(&sc))));
+        ("ready", fit(clauses), fix)
     };
-    let mut summary = summary;
-    if summary.len() > 158 {
-        let mut cut = 157;
-        while !summary.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        summary.truncate(cut);
-        summary.push('…');
-    }
     Json::obj(vec![
         ("success", Json::Bool(true)),
         ("tool", Json::String("wikifier".into())),
@@ -109,13 +127,77 @@ fn scope_text(sc: &scope::Scope) -> String {
     }
 }
 
-/// True when git's HEAD log changed after the map was last built. Cheap: two file times.
-/// A repository without a `.git` folder (a worktree, no git) is never reported stale.
-fn behind_head(root: &Path) -> bool {
-    let time = |p: std::path::PathBuf| -> Option<SystemTime> {
-        std::fs::metadata(p).ok()?.modified().ok()
-    };
-    let built = time(crate::layout::staging(root).join("incremental_status.json"));
-    let head = time(root.join(".git").join("logs").join("HEAD"));
-    matches!((built, head), (Some(built), Some(head)) if head > built)
+/// Join whole clauses with `; ` in the order given. While the line is over the cap, the
+/// clause with the highest rank (the least important) goes; the clause of rank 0 stays.
+fn fit(mut clauses: Vec<(u8, String)>) -> String {
+    loop {
+        let len = clauses.iter().map(|(_, c)| c.len()).sum::<usize>() + 2 * (clauses.len() - 1);
+        if len <= SUMMARY_CAP || clauses.len() == 1 {
+            break;
+        }
+        let drop = clauses
+            .iter()
+            .enumerate()
+            .max_by_key(|(i, (rank, _))| (*rank, *i))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        clauses.remove(drop);
+    }
+    clauses
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `prefix` and the items joined by commas, as many whole items as fit in `max`
+/// characters, then `, +N more`. At least one item is always named.
+fn list_clause(prefix: &str, items: &[String], max: usize) -> String {
+    for shown in (1..=items.len()).rev() {
+        let mut text = format!("{prefix}{}", items[..shown].join(", "));
+        if shown < items.len() {
+            text.push_str(&format!(", +{} more", items.len() - shown));
+        }
+        if text.len() <= max || shown == 1 {
+            return text;
+        }
+    }
+    prefix.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_drops_the_least_important_whole_clause_first() {
+        let long = "x".repeat(90);
+        let kept = fit(vec![
+            (0, "counts".to_string()),
+            (1, long.clone()),
+            (2, "documents written".to_string()),
+            (3, format!("scope: {long}")),
+        ]);
+        assert_eq!(kept, format!("counts; {long}; documents written"));
+        let alone = fit(vec![(0, "a".repeat(200)), (1, "b".to_string())]);
+        assert_eq!(alone, "a".repeat(200));
+    }
+
+    #[test]
+    fn a_list_is_shortened_by_whole_items() {
+        let items: Vec<String> = (0..10).map(|i| format!("folder{i}/ (3 files)")).collect();
+        let text = list_clause("outside: ", &items, 60);
+        assert!(text.len() <= 60, "{text}");
+        assert!(text.ends_with(" more"), "{text}");
+        assert!(
+            text.contains("folder0/ (3 files), folder1/ (3 files)"),
+            "{text}"
+        );
+        let one = list_clause("outside: ", &items, 5);
+        assert!(
+            one.starts_with("outside: folder0/ (3 files), +9 more"),
+            "{one}"
+        );
+        assert_eq!(list_clause("a: ", &items[..1], 1), "a: folder0/ (3 files)");
+    }
 }
