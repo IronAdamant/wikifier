@@ -38,6 +38,13 @@ cargo build --release
 ./target/release/wikifier --version
 ```
 
+Or install from npm (Linux x86_64, macOS, Windows x86_64; Node 18 or newer). The launcher runs the same release binary, which comes in a platform package npm picks for you:
+
+```bash
+npm install -g @iron_adamant/wikifier
+wikifier --version
+```
+
 `wikifier.sh`, `wikifier.ps1`, and `wikifier.bat` run that build from a checkout (`WIKIFIER_BIN` overrides the path). This program is the Rust binary; older Python releases still on PyPI are frozen, unsupported and not part of this repository.
 
 ## Connect an agent (MCP)

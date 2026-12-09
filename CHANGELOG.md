@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [Unreleased]
+
+### Added
+
+- npm packages: `@iron_adamant/wikifier` (a Node launcher with the `wikifier` bin) and one platform package per release binary (`@iron_adamant/wikifier-linux-x64`, `-darwin-x64`, `-darwin-arm64`, `-windows-x64`) holding the binary from the GitHub Release. The release workflow publishes them after the GitHub Release, with provenance, through npm trusted publishing; run it by hand with a tag to publish an existing release. `npm/pack-check.sh` (run in CI) packs them and runs the launcher; `tests/npm_versions.rs` keeps their versions equal to `Cargo.toml`. One-time setup: `docs/NPM-FIRST-PUBLISH.md`.
+
 ## [5.8.0] - 2026-12-10
 
 ### Fixed

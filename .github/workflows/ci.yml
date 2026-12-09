@@ -40,3 +40,15 @@ jobs:
 
       - name: Version
         run: cargo run --quiet -- --version
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: npm pack and launcher
+        shell: bash
+        run: bash npm/pack-check.sh
