@@ -6,4 +6,4 @@
 
 5.5.0: `library.md` is read and written through `crate::worktree::state` / `state_write`, and the folder cards live under the staging dir that `crate::worktree::staging` names.
 
-Unreleased: the status file also carries `head`, the git commit the whole map matches (`fresh.rs` reads it back through `read_status`).
+5.8.0: the status file also carries `head`, the git commit the whole map matches (`fresh.rs` reads it back through `read_status`).

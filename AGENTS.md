@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Entry point for any coding agent working in this repository, or using Wikifier on another tree. The day-to-day contract is `skills/run.md` (Agent Protocol v0.7, package 5.7.1). Read that file before substantive work. This file says what is live, what is history, and which rules are easy to miss.
+Entry point for any coding agent working in this repository, or using Wikifier on another tree. The day-to-day contract is `skills/run.md` (Agent Protocol v0.7, package 5.8.0). Read that file before substantive work. This file says what is live, what is history, and which rules are easy to miss.
 
 ## What this program is
 
@@ -104,6 +104,6 @@ This repo currently has Initial-stub Yellow rows for mapped files that have no w
 
 A read tool that builds the map on first use writes only `.wikifier_staging/` in a project with no Wikifier documents (opted in = `file_health.*`, `library.md`, `pending_updates.md`, `map_paths.txt`, `monitored_paths.txt`, `journal/` or `.wikifier/` in the root). `update_maps` and `init` write the documents. Every `readOnlyHint` tool is walked by `tests/lookup_writes_nothing.rs`; a new one must pass it.
 
-## A stale map heals itself (unreleased)
+## A stale map heals itself (5.8.0)
 
 Every reading tool (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`, `get_file_wiki`, `check_changes`, `health`, `validate`, `session_bootstrap`, `suggest_next_actions`, `get_resolution_diagnostics`, `get_barrel_reports`, `get_incremental_status`) refreshes a map that is behind the last commit before it answers (`src/fresh.rs`), writes only what a lookup may write, and adds `map_refreshed` (what happened and how long it took). `ready --json` says `ready` for such a map. Do not advise an agent to run `update_maps` for a map that is only behind a commit; a new tool that answers from the map goes into `fresh::reads_map` (`src/fresh.rs`).

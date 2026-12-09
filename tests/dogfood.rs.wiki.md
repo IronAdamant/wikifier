@@ -8,4 +8,4 @@
 
 5.6.0: the `src/api.rs` dependents also include `tests/behaviour_gaps.rs`, `tests/cache_and_artifacts.rs`, `tests/compact_replies.rs`, `tests/dogfood.rs`, `tests/parity.rs` and `tests/rust_reexports.rs`, which reach `api.rs` through `pub use api::{...}` in `src/lib.rs`.
 
-Unreleased: the `src/api.rs` dependents also include `tests/fresh_map.rs`.
+5.8.0: the `src/api.rs` dependents also include `tests/fresh_map.rs`.
