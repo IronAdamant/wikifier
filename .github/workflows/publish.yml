@@ -1,3 +1,15 @@
+# On a v*.*.* tag: test, build the four release binaries, publish a GitHub
+# Release with SHA256SUMS, then publish the npm packages.
+# workflow_dispatch runs only the npm job against an existing release.
+# Nothing in this file runs on a pull request.
+#
+# npm auth, one of two ways:
+# - Repository secret NPM_TOKEN set and accepted by npm: publish with it.
+# - NPM_TOKEN not set: npm trusted publishing (OIDC). Once every package has a
+#   trusted publisher (repo IronAdamant/wikifier, workflow publish.yml), delete
+#   the secret; a stale token overrides OIDC and fails with E404.
+# Either way packages are published with --provenance. The first publish of
+# each package is done by hand: see docs/NPM-FIRST-PUBLISH.md.
 name: Release
 
 on:
@@ -5,12 +17,18 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub Release tag to publish to npm, such as v5.8.0
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.event_name == 'push'
     name: Run tests
     runs-on: ubuntu-latest
     steps:
@@ -20,6 +38,7 @@ jobs:
         run: cargo test --locked
 
   build:
+    if: github.event_name == 'push'
     name: Build ${{ matrix.target }}
     needs: test
     runs-on: ${{ matrix.os }}
@@ -123,6 +142,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: github.event_name == 'push'
     name: GitHub release
     needs: build
     runs-on: ubuntu-latest
@@ -223,3 +243,125 @@ jobs:
             dist/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  npm:
+    name: npm registry
+    needs: release
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+          scope: "@iron_adamant"
+      # Node 22 ships npm 10.x. Trusted publishing needs npm >= 11.5.1.
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@^11.5.1 && npm --version
+      - name: Download the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          case "$tag" in
+            v[0-9]*)
+              case "$tag" in
+                *[!A-Za-z0-9._+-]*) echo "tag has unexpected characters"; exit 1 ;;
+              esac
+              ;;
+            *) echo "tag must look like v5.8.0"; exit 1 ;;
+          esac
+          mkdir -p dist
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          printf '%s\n' "$tag" > dist/release-tag.txt
+      - name: Publish platform packages, then the launcher
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          # setup-node writes an npmrc entry that reads NODE_AUTH_TOKEN.
+          use_oidc=1
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="${NPM_TOKEN}"
+            if npm whoami >/dev/null 2>&1; then
+              echo "npm auth: NPM_TOKEN secret"; use_oidc=0
+            else
+              echo "::warning::NPM_TOKEN is set but npm rejects it (expired or revoked); using trusted publishing (OIDC). Delete the stale secret."
+            fi
+          fi
+          if [ "$use_oidc" = 1 ]; then
+            # No token: use trusted publishing. Remove the token entry, since
+            # an empty or stale token overrides OIDC and npm returns E404.
+            echo "npm auth: trusted publishing (OIDC)"
+            unset NODE_AUTH_TOKEN NPM_TOKEN || true
+            if [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "${NPM_CONFIG_USERCONFIG}" ]; then
+              sed -i '/_authToken/d' "${NPM_CONFIG_USERCONFIG}" || true
+            fi
+          fi
+          tag="$(cat dist/release-tag.txt)"
+          version="${tag#v}"
+          publish() {
+            dir="$1"
+            case "$dir" in
+              ./npm/*) ;;
+              *) echo "refusing to publish a path npm would treat as a git repo: $dir"; exit 1 ;;
+            esac
+            name="$(npm pkg get name --prefix "$dir" | tr -d '"')"
+            if npm view "${name}@${version}" version >/dev/null 2>&1; then
+              echo "${name}@${version} is already published"
+              return 0
+            fi
+            # Scoped packages are restricted unless --access public is set.
+            # The ./ prefix keeps npm from reading npm/<pkg> as github.com/npm/<pkg>.
+            # repository.url is required for provenance. Set it here so a
+            # workflow_dispatch against an older tag still has the field.
+            npm pkg set repository.type=git repository.url="git+https://github.com/IronAdamant/wikifier.git" --prefix "$dir"
+            npm publish --access public --provenance "$dir"
+          }
+          # GitHub assets are named by Rust target and hold the binary at the
+          # archive root. npm packages use Node's platform ids (darwin, win32
+          # as windows), the os field they declare.
+          publish_asset() {
+            target="$1"
+            pkg="$2"
+            dir="./npm/${pkg}"
+            stem="wikifier-${version}-${target}"
+            if [ -f "dist/${stem}.zip" ]; then
+              unzip -o -j -q "dist/${stem}.zip" -d "$dir"
+              test -f "$dir/wikifier.exe"
+            else
+              tar -xzf "dist/${stem}.tar.gz" -C "$dir"
+              test -x "$dir/wikifier"
+            fi
+            npm pkg set version="${version}" --prefix "$dir"
+            publish "$dir"
+          }
+          publish_asset x86_64-unknown-linux-gnu wikifier-linux-x64
+          publish_asset x86_64-apple-darwin wikifier-darwin-x64
+          publish_asset aarch64-apple-darwin wikifier-darwin-arm64
+          publish_asset x86_64-pc-windows-msvc wikifier-windows-x64
+          node -e '
+            const fs = require("fs");
+            const path = "npm/wikifier/package.json";
+            const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
+            const version = process.argv[1];
+            pkg.version = version;
+            for (const key of Object.keys(pkg.optionalDependencies || {})) {
+              pkg.optionalDependencies[key] = version;
+            }
+            fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
+          ' "$version"
+          publish ./npm/wikifier
