@@ -357,8 +357,13 @@ fn a_project_that_is_not_a_git_checkout_is_never_behind() {
     write(&root, "src/b.rs", "use crate::a::a;\n");
     let state = ready(&root);
     assert!(!text(&state, "summary").contains("behind"), "{state}");
+    // No commit to be behind, but the new file is on disk: the note says that, not "commit".
     let reply = call("list_paths", &root, "");
-    assert!(reply.get("map_refreshed").is_none(), "{reply}");
+    let note = text(&reply, "map_refreshed");
+    assert!(
+        note.contains("1 file (1 new) changed on disk") && !note.contains("commit"),
+        "{reply}"
+    );
 }
 
 #[test]

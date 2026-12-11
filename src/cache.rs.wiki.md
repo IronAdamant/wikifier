@@ -11,3 +11,5 @@ Confidence is computed when an edge is read: dynamic 0.4, conditional 0.55, via 
 Public names: `check_consistency`, `rebuild`, `Consistency`, `Session`, `payload_path`, `by_src_path`, `commit_pending_path`, `load_dependencies`, `InternalEdge`, `confidence`, `acs_reason`, `confidence_of`, `format_edge_line`, `DependencyView`, `load_dependency_view`, `load_internal_edges`, `load_dependents`, `list_prefix`, `all_paths`, `FileUpdate`, `upsert_file`, `remove_file`, `indexed_rows`, `index_by_path`, `hash_if_unchanged`, `payload_bytes`, `stat_ns`, `edges`, `rel_string`, `write_barrel_record`, `prune_barrel_files`.
 
 5.5.0: `cache_root` sits under `crate::worktree::staging`, so a worktree's cache is its overlay. `wk_cache/parser` holds the parser stamp; a cache without the current stamp has its Rust files parsed again on the next map run.
+
+5.9.0: `stamp_of` gives the `(mtime_ns, size)` of metadata already read; `stat_ns` uses it.

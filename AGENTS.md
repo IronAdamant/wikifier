@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Entry point for any coding agent working in this repository, or using Wikifier on another tree. The day-to-day contract is `skills/run.md` (Agent Protocol v0.7, package 5.8.0). Read that file before substantive work. This file says what is live, what is history, and which rules are easy to miss.
+Entry point for any coding agent working in this repository, or using Wikifier on another tree. The day-to-day contract is `skills/run.md` (Agent Protocol v0.7, package 5.9.0). Read that file before substantive work. This file says what is live, what is history, and which rules are easy to miss.
 
 ## What this program is
 
@@ -20,7 +20,7 @@ On this repo, or on any Wikifier-managed tree:
 4. After the edit: `wikifier record-change "<file>" "<why>"`. Include a short subid in the reason.
 5. Refresh that file's `<file>.wiki.md` only.
 6. `wikifier mark-green "<file>" "<why>"`.
-7. `wikifier update-maps` only for a change no commit or `record-change` has seen (a new scope, uncommitted import edits). A map that is behind the last commit needs no call: the next lookup refreshes it.
+7. `wikifier update-maps` only for a change to the scope. A map that is behind the last commit, or older than a file edited, added or deleted on disk (committed or not, `record-change` or not), needs no call: the next lookup refreshes it and says so in `map_refreshed`.
 
 Many files: `wikifier record-changes -r "path/or/glob=why" --only <your files> --green`.
 
@@ -104,6 +104,6 @@ This repo currently has Initial-stub Yellow rows for mapped files that have no w
 
 A read tool that builds the map on first use writes only `.wikifier_staging/` in a project with no Wikifier documents (opted in = `file_health.*`, `library.md`, `pending_updates.md`, `map_paths.txt`, `monitored_paths.txt`, `journal/` or `.wikifier/` in the root). `update_maps` and `init` write the documents. Every `readOnlyHint` tool is walked by `tests/lookup_writes_nothing.rs`; a new one must pass it.
 
-## A stale map heals itself (5.8.0)
+## A stale map heals itself (5.8.0, uncommitted files 5.9.0)
 
-Every reading tool (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`, `get_file_wiki`, `check_changes`, `health`, `validate`, `session_bootstrap`, `suggest_next_actions`, `get_resolution_diagnostics`, `get_barrel_reports`, `get_incremental_status`) refreshes a map that is behind the last commit before it answers (`src/fresh.rs`), writes only what a lookup may write, and adds `map_refreshed` (what happened and how long it took). `ready --json` says `ready` for such a map. Do not advise an agent to run `update_maps` for a map that is only behind a commit; a new tool that answers from the map goes into `fresh::reads_map` (`src/fresh.rs`).
+Every reading tool (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`, `get_file_wiki`, `check_changes`, `health`, `validate`, `session_bootstrap`, `suggest_next_actions`, `get_resolution_diagnostics`, `get_barrel_reports`, `get_incremental_status`) refreshes a map that is behind the last commit before it answers (`src/fresh.rs`), writes only what a lookup may write, and adds `map_refreshed` (what happened and how long it took). `ready --json` says `ready` for such a map. Since 5.9.0 the same refresh runs when files changed on disk since their map rows were written, committed or not (an edit nobody recorded, a new file, a deleted one): `fresh::disk_changes` walks the scope once and compares each file's size and mtime with its row, reading no file content. `check_changes` is left out of that check because it reports those files itself. The note then reads `2 files (1 edited, 1 new) changed on disk since the map was made; refreshed it in 180 ms (2 files parsed).` and is kept on an error reply too (a lookup that fails after the refresh still says the map was refreshed). `ready --json` names such files in its summary (`2 files (1 edited, 1 new) changed since the map, the next lookup refreshes it`) and stays `ready`. Do not advise an agent to run `update_maps` for a map that is only behind a commit or a file; a new tool that answers from the map goes into `fresh::reads_map` (`src/fresh.rs`).

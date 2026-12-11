@@ -1,6 +1,6 @@
 {
   "name": "@iron_adamant/wikifier",
-  "version": "5.8.0",
+  "version": "5.9.0",
   "description": "Launcher for the Wikifier binary: a resolved import map, per-file wikis and a change journal for coding agents. The Rust build has no npm dependencies.",
   "license": "MIT",
   "repository": {
@@ -14,10 +14,10 @@
     "bin"
   ],
   "optionalDependencies": {
-    "@iron_adamant/wikifier-linux-x64": "5.8.0",
-    "@iron_adamant/wikifier-darwin-x64": "5.8.0",
-    "@iron_adamant/wikifier-darwin-arm64": "5.8.0",
-    "@iron_adamant/wikifier-windows-x64": "5.8.0"
+    "@iron_adamant/wikifier-linux-x64": "5.9.0",
+    "@iron_adamant/wikifier-darwin-x64": "5.9.0",
+    "@iron_adamant/wikifier-darwin-arm64": "5.9.0",
+    "@iron_adamant/wikifier-windows-x64": "5.9.0"
   },
   "engines": {
     "node": ">=18"

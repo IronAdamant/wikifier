@@ -292,6 +292,7 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
         "tests/cli_surface.rs",
         "tests/compact_replies.rs",
         "tests/contract_gaps.rs",
+        "tests/disk_changes.rs",
         "tests/dogfood.rs",
         "tests/drift_alerts.rs",
         "tests/fresh_map.rs",

@@ -1,6 +1,6 @@
 # Wikifier Agent Protocol v0.7
 
-**Package 5.8.0** (live version: `wikifier --version`, from `Cargo.toml`) · **Status:** active, supersedes v0.6 · **Scope:** agent-to-agent codebase wiki for token-efficient lookup. Not a human docs product, not an issue tracker.
+**Package 5.9.0** (live version: `wikifier --version`, from `Cargo.toml`) · **Status:** active, supersedes v0.6 · **Scope:** agent-to-agent codebase wiki for token-efficient lookup. Not a human docs product, not an issue tracker.
 
 This file is the contract for any agent operating Wikifier. Part 1 is all you need day to day; Part 2 is reference. In the Wikifier repository, `AGENTS.md` is the entry point and points here.
 
@@ -20,7 +20,7 @@ This file is the contract for any agent operating Wikifier. Part 1 is all you ne
 | 4. Before editing a file | `prepare_edit(file)` (status, wiki, deps, dependents) | `prepare-edit <file>` |
 | 5. After editing it | `record_change(file, why)` — **never skip** | `record-change <file> "<why>"` |
 | 6. After refreshing its wiki | `mark_green(file)` — closes the loop; **refused** if the wiki misses public symbols you added/removed | `mark-green <file>` |
-| 7. Scope or imports changed in files you have not recorded | `update_maps` (a map behind the last commit needs no call: readers refresh it) | `update-maps` |
+| 7. Scope changed (a new map folder) | `update_maps` (a map behind the last commit, or older than an edited, new or deleted file, needs no call: readers refresh it) | `update-maps` |
 | 5+6 for many files | `record_changes(reasons, green=True)` — reasons per path/glob/`dir/`, from git | `record-changes -r "src/=why" --green` |
 
 - `project_root=` (MCP/library) is optional and defaults to the server's working directory; pass it, or `--target DIR` / `WIKIFIER_PROJECT_ROOT` (CLI), only for a project other than the current directory. **A root that does not exist is an error** — nothing is ever written elsewhere.
@@ -67,7 +67,7 @@ wikifier: tools core
 ### Paste into new sessions
 
 ```
-You are operating inside a Wikifier-managed codebase (Agent Protocol v0.7, package 5.8.0).
+You are operating inside a Wikifier-managed codebase (Agent Protocol v0.7, package 5.9.0).
 It is an agent-to-agent wiki: look things up (health, file wikis, deps) instead of re-reading sources.
 
 SELECTIVE WORK: only update 🔴 Red and actionable 🟡 Yellow files; never re-wiki 🟢 Green files;
@@ -79,7 +79,7 @@ Many files: record_changes({"path or glob or dir/": "why"}, green=True, only=[fi
 mark_green checks the wiki against the code: if it lists undocumented symbols, document them and retry.
 review_modularity actions (line count, fan-in) and changed_lines on a content-yellow file are alerts
 in that same actions[]. Do not split a file because of an alert.
-Run update_maps only for a change no commit or record_change has seen (a new scope, uncommitted import edits); a map that is behind the last commit is refreshed by the next lookup. Pass project_root= for external projects.
+Run update_maps only for a change of scope; a map that is behind the last commit, or older than a file edited, added or deleted on disk (committed or not), is refreshed by the next lookup, which says so in map_refreshed. Pass project_root= for external projects.
 Never skip record_change after an edit; never skip mark_green after refreshing that file's wiki.
 ```
 
@@ -246,6 +246,7 @@ wikifier --target /abs/project mark-green src/api/client.py "Wiki reflects the n
 
 `init` copies only `index.html`. Run `wikifier serve` and open `http://localhost:8787/index.html` (browsers block `file://` fetches). It is a read-only view of the same artifacts; `diagnostics.html` is maintainer-only and stays in the Wikifier repo. `wikifier serve` also answers read-only JSON at `/__wikifier/api/*` (`file`, `dependencies`, `dependents`, `cycles`, `journal`, `bootstrap`, `diagnostics`).
 
-- 5.8.0: a reader that answers from the map (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`, `get_file_wiki`, `check_changes`, `health`, `validate`, `session_bootstrap` / `get_project_status`, `suggest_next_actions` / `issues` / `get_files_needing_attention`, `get_resolution_diagnostics`, `get_barrel_reports`, `get_incremental_status`) first brings the map up to date when a commit since the last map changed a file it is made from (a source file in the scope, `Cargo.toml`, `package.json`, `tsconfig*.json`, `jsconfig.json`, `map_paths.txt`, `monitored_paths.txt`, `exclude_patterns.txt`). It is the incremental `update_maps` (unchanged files are skipped by size and mtime) and the reply says so in `map_refreshed` with the time it took, or that refreshing failed and the answer comes from the old map. `update_maps` records the commit it saw as `head` in `incremental_status.json`; a commit that touched only documents, tests or folders outside the scope moves nothing. `ready --json` calls a map that is behind a commit `ready` (state `ready`, no `fix`): the summary says `behind the last commit, the next lookup refreshes it`. State `stale` is gone. `why_file`, `search_journal` and the writers do not read the map and do not refresh it. The summary is built from whole clauses (counts, behind, outside the scope, documents, scope) and the least important are dropped to fit 158 characters.
+- 5.8.0: a reader that answers from the map (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`, `get_file_wiki`, `check_changes`, `health`, `validate`, `session_bootstrap` / `get_project_status`, `suggest_next_actions` / `issues` / `get_files_needing_attention`, `get_resolution_diagnostics`, `get_barrel_reports`, `get_incremental_status`) first brings the map up to date when a commit since the last map changed a file it is made from (a source file in the scope, `Cargo.toml`, `package.json`, `tsconfig*.json`, `jsconfig.json`, `map_paths.txt`, `monitored_paths.txt`, `exclude_patterns.txt`). It is the incremental `update_maps` (unchanged files are skipped by size and mtime) and the reply says so in `map_refreshed` with the time it took, or that refreshing failed and the answer comes from the old map. `update_maps` records the commit it saw as `head` in `incremental_status.json`; a commit that touched only documents, tests or folders outside the scope moves nothing. `ready --json` calls a map that is behind a commit `ready` (state `ready`, no `fix`): the summary says `behind the last commit, the next lookup refreshes it`. State `stale` is gone. `why_file`, `search_journal` and the writers do not read the map and do not refresh it. The summary is built from whole clauses (counts, behind, outside the scope, documents, scope) and the least important are dropped to fit 158 characters.
+- 5.9.0: the same readers also bring the map up to date when files changed on disk since their rows were written, committed or not (an edit no `record_change` saw, a new file, a deleted one). One walk of the scope compares each file's size and mtime with its row; no file is read. `map_refreshed` then reads `N files (E edited, W new, G gone) changed on disk since the map was made; refreshed it in X ms (P files parsed).` (kinds that are zero are left out; a `map_paths.txt` that names a missing folder says so). `check_changes` is excluded: it reports those files. `map_refreshed` is now also on an error reply (a lookup that fails right after the refresh).` `ready --json` adds a clause `N files (...) changed since the map, the next lookup refreshes it` and stays `ready`.
 - 5.7.1: a reader that builds the map on first use writes only `.wikifier_staging/` unless the project already has Wikifier documents in its root (or `.wikifier/`); the reply's `map_note` says so and names `update_maps`, which writes `library.md` and `file_health.*`.
 - Round 3 (5.7.0): `wikifier ready [--json]` prints one readiness line (`ready`, `empty`, `stale`, `damaged`) with the call that fixes it. A reader (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`) builds the map when there is none, and answers `NotInMap` ("not in the map (scope: ...)") for a path the map does not hold. `update_maps` lists `scope.uncovered` (source folders outside `map_paths.txt`) and takes `add_uncovered: true` / `--add-uncovered`. `record_changes` takes `since: "A..B"` and `from_commits: true` (CLI `--since A..B --from-commits`) to record a merge with the commits' subjects as reasons. Read-only tools carry `readOnlyHint` in `tools/list`.
