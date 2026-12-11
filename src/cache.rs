@@ -628,7 +628,11 @@ pub fn payload_bytes(root: &Path, rel: &str) -> Option<Vec<u8>> {
 }
 
 pub fn stat_ns(path: &Path) -> Option<(u128, u64)> {
-    let meta = fs::metadata(path).ok()?;
+    stamp_of(&fs::metadata(path).ok()?)
+}
+
+/// `(mtime_ns, size)` of metadata already in hand, the stamp [`stat_ns`] gives.
+pub fn stamp_of(meta: &fs::Metadata) -> Option<(u128, u64)> {
     let mtime = meta
         .modified()
         .ok()?

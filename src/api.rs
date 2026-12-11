@@ -99,49 +99,74 @@ thread_local! {
     static REFRESHED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// A reader that answers from the map brings it up to date first when a commit changed a
-/// file the map is made from (see `fresh::check`). Incremental: files whose size and mtime
-/// match are skipped, so a few changed files cost a walk plus their parse. The reply says
-/// it happened and how long it took (`map_refreshed`); a refresh that fails says so and
-/// the answer comes from the map as it was.
-fn refresh_if_behind(root: &Path) {
-    match crate::fresh::check(root, None) {
-        crate::fresh::Verdict::Current => {}
-        crate::fresh::Verdict::Unchanged(head) => crate::fresh::record_head(root, &head),
-        crate::fresh::Verdict::Behind => {
-            let started = std::time::Instant::now();
-            let built = update_maps_lookup(
-                root,
-                &MapRun {
-                    full: false,
-                    quiet: true,
-                    directory: None,
-                    max_files: None,
-                    stream: false,
-                },
-            );
-            let note = if built.get("success").and_then(|s| s.as_bool()) == Some(true) {
-                let parsed = match built.get("files_parsed") {
-                    Some(Json::Int(n)) => *n,
-                    _ => 0,
-                };
-                format!(
-                    "The map was behind the last commit; refreshed it in {} ms ({parsed} files parsed).",
-                    started.elapsed().as_millis()
-                )
-            } else {
-                let why = built
-                    .get("error")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("the build failed");
-                format!(
-                    "The map is behind the last commit and refreshing it failed: {why}. This answer may be out of date; to retry call {}.",
-                    crate::hints::call("update_maps", "", "wikifier update-maps")
-                )
-            };
-            REFRESHED.with(|c| *c.borrow_mut() = Some(note));
+/// A reader that answers from the map brings it up to date first when the map is older than
+/// the project: a commit changed a file the map is made from (see `fresh::check`), or a file
+/// changed on disk since its row was written, committed or not (`fresh::disk_changes`; an
+/// edit no `record-change` saw, a new file, a deleted one). Incremental: files whose size
+/// and mtime match are skipped, so a few changed files cost a walk plus their parse. The
+/// reply says it happened and how long it took (`map_refreshed`), also when the reply is an
+/// error; a refresh that fails says so and the answer comes from the map as it was.
+/// `check_changes` is left out of the disk check: it reports those very files.
+fn refresh_if_behind(root: &Path, name: &str) {
+    let behind = match crate::fresh::check(root, None) {
+        crate::fresh::Verdict::Current => false,
+        crate::fresh::Verdict::Unchanged(head) => {
+            crate::fresh::record_head(root, &head);
+            false
         }
+        crate::fresh::Verdict::Behind => true,
+    };
+    let on_disk = if behind || matches!(name, "check-changes" | "check_changes") {
+        None
+    } else {
+        crate::fresh::disk_changes(root).filter(|found| found.total() > 0)
+    };
+    if !behind && on_disk.is_none() {
+        return;
     }
+    let cause = match &on_disk {
+        Some(found) => found.cause(),
+        None => "The map was behind the last commit".to_string(),
+    };
+    let started = std::time::Instant::now();
+    let run = MapRun {
+        full: false,
+        quiet: true,
+        directory: None,
+        max_files: None,
+        stream: false,
+    };
+    // Files that changed on disk are the only ones to hash and parse; the walk still finds
+    // the deleted ones and the rest keep their rows without another stat.
+    let built = match on_disk.as_ref().filter(|found| !found.scope_error) {
+        Some(found) => update_maps_inner(root, &run, Some(&found.parse), true),
+        None => update_maps_lookup(root, &run),
+    };
+    let note = if built.get("success").and_then(|s| s.as_bool()) == Some(true) {
+        let parsed = match built.get("files_parsed") {
+            Some(Json::Int(n)) => *n,
+            _ => 0,
+        };
+        format!(
+            "{cause}; refreshed it in {} ms ({parsed} files parsed).",
+            started.elapsed().as_millis()
+        )
+    } else {
+        let why = built
+            .get("error")
+            .and_then(|s| s.as_str())
+            .unwrap_or("the build failed");
+        let cause = if on_disk.is_some() {
+            cause
+        } else {
+            "The map is behind the last commit".to_string()
+        };
+        format!(
+            "{cause} and refreshing it failed: {why}. This answer may be out of date; to retry call {}.",
+            crate::hints::call("update_maps", "", "wikifier update-maps")
+        )
+    };
+    REFRESHED.with(|c| *c.borrow_mut() = Some(note));
 }
 
 fn note_lookup_only() {
@@ -4392,10 +4417,10 @@ pub fn dispatch(
     {
         reply.insert("map_note", Json::String(lookup_only_note()));
     }
+    // On an error reply too: the first lookup after a refresh may be the one that fails
+    // (a file the older commit did not have), and the reader still needs to know.
     if let Some(note) = REFRESHED.with(|c| c.borrow_mut().take()) {
-        if reply.get("success").and_then(|v| v.as_bool()) == Some(true) {
-            reply.insert("map_refreshed", Json::String(note));
-        }
+        reply.insert("map_refreshed", Json::String(note));
     }
     reply
 }
@@ -4417,7 +4442,7 @@ pub(crate) fn dispatch_main(
         flags.get("reason").cloned().unwrap_or_default()
     };
     if crate::fresh::reads_map(name) {
-        refresh_if_behind(root);
+        refresh_if_behind(root, name);
     }
     match name {
         "check-changes" | "check_changes" => check_changes(root),

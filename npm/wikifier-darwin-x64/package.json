@@ -1,6 +1,6 @@
 {
   "name": "@iron_adamant/wikifier-darwin-x64",
-  "version": "5.8.0",
+  "version": "5.9.0",
   "description": "Platform binary for Wikifier. Populated by the GitHub Release workflow; not published from a pull request.",
   "license": "MIT",
   "repository": {

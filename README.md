@@ -21,11 +21,11 @@ Download a binary from the [GitHub releases](https://github.com/IronAdamant/wiki
 Check `SHA256SUMS`, unpack, and put `wikifier` (`wikifier.exe` on Windows) on your `PATH`:
 
 ```bash
-# Linux x86_64, 5.8.0
-curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.8.0/SHA256SUMS
-curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.8.0/wikifier-5.8.0-x86_64-unknown-linux-gnu.tar.gz
+# Linux x86_64, 5.9.0
+curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.9.0/SHA256SUMS
+curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.9.0/wikifier-5.9.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf wikifier-5.8.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf wikifier-5.9.0-x86_64-unknown-linux-gnu.tar.gz
 ./wikifier --version
 ```
 
@@ -121,6 +121,10 @@ wikifier: tools core
 | add an import between two modules | `get_cycles` | cycles are a property of the whole graph |
 | change a file you did not write | `why_file` | the reasons agents recorded, which git log does not keep |
 | commit | `health` or `check_changes` | modularity alerts: a file over the line or fan-in limit |
+
+### A map that is never older than the files, or says so
+
+Every reading tool (`get_dependents`, `get_dependencies`, `get_cycles`, `list_paths`, `prepare_edit`, `get_file_wiki`, `health`, `session_bootstrap`, ...) checks the map against the project before it answers. If a commit changed a file the map is made from, or a file was edited, added or deleted on disk since its map row was written (committed or not, with or without `record_change`), it brings the map up to date first (incremental: unchanged files are skipped by size and mtime) and adds `map_refreshed` to the reply, also when the reply is an error: `2 files (1 edited, 1 new) changed on disk since the map was made; refreshed it in 180 ms (2 files parsed).` The check reads no file: one walk of the scope compares each file's size and mtime with its row (about 10 ms more per lookup on 1,000 files, 50 to 85 ms on 10,000, Windows). `check_changes` skips it because it reports those files itself. `ready --json` stays `ready` and names the files in its summary.
 
 ### Worktrees
 

@@ -360,12 +360,12 @@ fn tool_spec(
             &[],
         ),
         "get_dependencies" => (
-            "What a file imports: the project files it resolves to (line, confidence), external crates or packages, and imports that did not resolve.",
+            "What a file imports: the project files it resolves to (line, confidence), external crates or packages, and imports that did not resolve. The answer is current: files edited, added or deleted since the map was made (committed or not) are re-read first, and map_refreshed says how many.",
             &["project_root", "file"],
             &[],
         ),
         "get_dependents" => (
-            "Who breaks if I change this file: every mapped file that imports it, from resolved imports (Rust mod, crate::, super::, glob imports and pub use re-exports followed to the defining file; JS/TS barrels). Grep misses those and matches comments. Call it before you change a struct, trait, enum, signature or export. First 50, then per-directory counts. A file the map does not cover is an error, not an empty list.",
+            "Who breaks if I change this file: every mapped file that imports it, from resolved imports (Rust mod, crate::, super::, glob imports and pub use re-exports followed to the defining file; JS/TS barrels). Grep misses those and matches comments. Call it before you change a struct, trait, enum, signature or export. First 50, then per-directory counts. The answer is current: files edited, added or deleted since the map was made (committed or not) are re-read first, and map_refreshed says how many. A file the map does not cover is an error, not an empty list.",
             &["project_root", "file"],
             &[],
         ),
@@ -410,7 +410,7 @@ fn tool_spec(
             &[],
         ),
         "update_maps" => (
-            "Rebuild or refresh the import map. Readers build it on first use, so call this to force a refresh, or with add_uncovered=true to include source folders the scope left out.",
+            "Rebuild or refresh the import map. Readers build it on first use and bring it up to date before they answer (map_refreshed in the reply), so call this only to force a full pass, or with add_uncovered=true to include source folders the scope left out.",
             &["project_root"],
             &[],
         ),
@@ -609,7 +609,7 @@ fn initialize() -> Json {
 
 /// When Wikifier beats grep, in the `initialize` instructions. Agents in M5 used grep
 /// for everything because nothing said this.
-pub const GUIDE: &str = "Wikifier answers from a resolved import map, not text matches. Prefer it to grep for: get_dependents before you change a struct, trait, enum, signature or export (every importer, including those that reach it through Rust globs or pub use re-exports and JS/TS barrels, which grep misses); get_cycles before you add an import between modules; why_file before you change a file you did not write; health or check_changes before you commit (modularity alerts: a file over the line or fan-in limit). In a git worktree, pass worktree_root (absolute path) to read tools so answers describe your tree, not main. Writers (record_change, mark_green) run on main only.";
+pub const GUIDE: &str = "Wikifier answers from a resolved import map, not text matches. Prefer it to grep for: get_dependents before you change a struct, trait, enum, signature or export (every importer, including those that reach it through Rust globs or pub use re-exports and JS/TS barrels, which grep misses); get_cycles before you add an import between modules; why_file before you change a file you did not write; health or check_changes before you commit (modularity alerts: a file over the line or fan-in limit). In a git worktree, pass worktree_root (absolute path) to read tools so answers describe your tree, not main. Writers (record_change, mark_green) run on main only. A reply with map_refreshed means the map was older than the files on disk and was brought up to date first (an unrecorded edit, a new or deleted file, a commit); read it, the answer already includes the change.";
 
 fn resources_list() -> Json {
     Json::obj(vec![(

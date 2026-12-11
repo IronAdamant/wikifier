@@ -58,6 +58,16 @@ impl Scope {
 }
 
 pub fn detect(root: &Path) -> Scope {
+    detect_with(root, true)
+}
+
+/// [`detect`] without the walk that counts source files outside the scope (`uncovered` stays
+/// empty). For a caller that only needs the folders to walk and must stay cheap.
+pub fn detect_lean(root: &Path) -> Scope {
+    detect_with(root, false)
+}
+
+fn detect_with(root: &Path, count_uncovered: bool) -> Scope {
     let mut warnings = Vec::new();
     let (child_count, child_sample) = child_projects(root);
     let container = child_count >= 3;
@@ -81,7 +91,7 @@ pub fn detect(root: &Path) -> Scope {
         ));
     }
     let ok = warnings.is_empty();
-    let uncovered = if container || full_tree || prefixes.is_empty() {
+    let uncovered = if !count_uncovered || container || full_tree || prefixes.is_empty() {
         Vec::new()
     } else {
         uncovered_dirs(root, &prefixes)
@@ -348,6 +358,82 @@ pub fn collect(root: &Path, scope: &Scope) -> Result<Vec<PathBuf>, String> {
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+/// A file found by [`collect_stamped`]: its path relative to the root and `(mtime_ns, size)`.
+pub type Stamped = (String, Option<(u128, u64)>);
+
+/// What [`collect`] finds, as `(rel, (mtime_ns, size))`, unsorted. The stamp comes from the
+/// directory entry, which on Windows already carries it (one pass instead of one stat per
+/// file); `None` when it cannot be read. For a reader that only compares stamps.
+pub fn collect_stamped(root: &Path, scope: &Scope) -> Result<Vec<Stamped>, String> {
+    if scope.container {
+        return Err("container root is not a project".into());
+    }
+    if !scope.missing_dirs.is_empty() {
+        return Err(format!("missing scope: {}", scope.missing_dirs.join(", ")));
+    }
+    let (ex_names, ex_globs) = excludes(root);
+    let mut out = Vec::new();
+    if scope.full_tree {
+        walk_stamped(root, "", &ex_names, &ex_globs, &mut out);
+    } else {
+        for pref in &scope.prefixes {
+            let dir = root.join(pref);
+            if dir.is_dir() {
+                walk_stamped(&dir, pref, &ex_names, &ex_globs, &mut out);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    Ok(out)
+}
+
+fn walk_stamped(
+    dir: &Path,
+    rel: &str,
+    ex_names: &[String],
+    ex_globs: &[String],
+    out: &mut Vec<Stamped>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if ex_names.iter().any(|n| n == &name) || ex_globs.iter().any(|g| fnmatch(g, &name)) {
+            continue;
+        }
+        let kind = ent.file_type();
+        let plain = matches!(&kind, Ok(k) if !k.is_symlink());
+        if plain && matches!(&kind, Ok(k) if k.is_file()) && !is_source(Path::new(&name)) {
+            continue;
+        }
+        let child = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        // A symlink follows its target, as in `walk`.
+        let (is_dir, is_file, meta, path) = match kind {
+            Ok(k) if plain => (k.is_dir(), k.is_file(), ent.metadata().ok(), ent.path()),
+            _ => {
+                let path = ent.path();
+                (
+                    path.is_dir(),
+                    path.is_file(),
+                    fs::metadata(&path).ok(),
+                    path,
+                )
+            }
+        };
+        if is_dir {
+            walk_stamped(&path, &child, ex_names, ex_globs, out);
+        } else if is_file && is_source(&path) {
+            out.push((child, meta.as_ref().and_then(crate::cache::stamp_of)));
+        }
+    }
 }
 
 fn walk(root: &Path, dir: &Path, ex_names: &[String], ex_globs: &[String], out: &mut Vec<PathBuf>) {

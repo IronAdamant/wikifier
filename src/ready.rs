@@ -1,8 +1,10 @@
 //! `wikifier ready --json`: one line saying whether the map can answer, for the harness and
 //! for an agent that wants to know before it asks. It reads counters, one small status file
-//! and git's HEAD; it walks no source tree beyond the top-level folders. A map that is behind
-//! the last commit is ready: every reading tool brings it up to date before it answers, so
-//! nothing has to be done by hand (`fresh.rs`).
+//! and git's HEAD, and stats the mapped files. A map that is behind
+//! the last commit, or one with files edited on disk since it was made, is ready: every
+//! reading tool brings it up to date before it answers, so nothing has to be done by hand
+//! (`fresh.rs`). The line says so, in whole clauses, so a reader is not told the counts are
+//! current when they are not. The disk check is a walk and a stat per mapped file.
 
 use std::path::Path;
 
@@ -69,10 +71,25 @@ pub fn ready(root: &Path) -> Json {
         let counts = format!("{} files mapped, {edges} edges", paths.len());
         let behind = matches!(fresh::check(root, Some(&sc)), Verdict::Behind);
         let behind_text = "behind the last commit, the next lookup refreshes it".to_string();
+        // Files edited, added or removed since the map was made, committed or not.
+        let on_disk = if behind {
+            None
+        } else {
+            fresh::disk_changes(root).filter(|found| found.total() > 0)
+        };
+        let disk_text = on_disk.map(|found| {
+            format!(
+                "{} changed since the map, the next lookup refreshes it",
+                found.phrase()
+            )
+        });
         let mut fix = None;
         let mut clauses = vec![(0, counts.clone())];
         if behind {
             clauses.push((1, behind_text.clone()));
+        }
+        if let Some(text) = &disk_text {
+            clauses.push((1, text.clone()));
         }
         if !sc.uncovered.is_empty() {
             let list: Vec<String> = sc
@@ -81,7 +98,10 @@ pub fn ready(root: &Path) -> Json {
                 .map(|(d, n)| format!("{d}/ ({n} files)"))
                 .collect();
             // What is left of the line once the clauses that must stay are in.
-            let fixed = counts.len() + if behind { behind_text.len() + 2 } else { 0 } + 2;
+            let fixed = counts.len()
+                + if behind { behind_text.len() + 2 } else { 0 }
+                + disk_text.as_ref().map_or(0, |t| t.len() + 2)
+                + 2;
             clauses.push((
                 2,
                 list_clause(
