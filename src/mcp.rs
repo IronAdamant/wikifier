@@ -98,7 +98,15 @@ pub fn configure() -> Result<(), String> {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
     let state = GroupState::load(
-        root.map(|root| root.join("AGENTS.md")),
+        root.map(|root| {
+            let a = root.join("AGENTS.md");
+            if a.is_file() {
+                a
+            } else {
+                let g = root.join("GEMINI.md");
+                if g.is_file() { g } else { a }
+            }
+        }),
         env(TOOLS_VAR),
         env(DISABLE_VAR),
     )?;

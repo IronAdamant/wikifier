@@ -2927,6 +2927,8 @@ fn strings(items: &[String]) -> Json {
 /// bookkeeping, not work that needs a reason, so `record_changes` skips it and says so.
 const TOOL_STATE_DIRS: &[&str] = &[
     ".claude",
+    ".agents",
+    ".gemini",
     ".swarmnotes",
     ".trammel",
     ".stele-context",
