@@ -5206,4 +5206,14 @@ mod tests {
         assert!(dashboard_html(&root).contains("<html"), "dashboard");
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn tool_state_path_skips_agy_and_agent_dirs() {
+        assert!(tool_state_path(".agents/workflows/plan.md"));
+        assert!(tool_state_path(".gemini/settings.json"));
+        assert!(tool_state_path(".claude/settings.local.json"));
+        assert!(tool_state_path(".agents/"));
+        assert!(!tool_state_path("src/api.rs"));
+        assert!(!tool_state_path("GEMINI.md"));
+    }
 }

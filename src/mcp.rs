@@ -16,10 +16,11 @@ use crate::mcp_groups::{AgentTools, Selection, DISABLE_VAR, TOOLS_VAR};
 pub struct GroupState {
     pub selection: Selection,
     pub warnings: Vec<String>,
-    /// A switch is set or AGENTS.md has an `agent-tools` block. Only then do `initialize`
-    /// and `list_core_tools` carry the groups line.
+    /// A switch is set or AGENTS.md (or GEMINI.md) has an `agent-tools` block. Only then do
+    /// `initialize` and `list_core_tools` carry the groups line.
     pub shaped: bool,
-    agents: Option<PathBuf>,
+    root: Option<PathBuf>,
+    active_file: Option<PathBuf>,
     stamp: Option<(std::time::SystemTime, u64)>,
     env_tools: Option<String>,
     env_disable: Option<String>,
@@ -44,7 +45,8 @@ pub fn groups_state() -> GroupState {
             selection: Selection::all(),
             warnings: Vec::new(),
             shaped: false,
-            agents: None,
+            root: None,
+            active_file: None,
             stamp: None,
             env_tools: None,
             env_disable: None,
@@ -53,13 +55,20 @@ pub fn groups_state() -> GroupState {
 
 impl GroupState {
     fn load(
-        agents: Option<PathBuf>,
+        root: Option<PathBuf>,
         env_tools: Option<String>,
         env_disable: Option<String>,
     ) -> Result<Self, String> {
-        let stamp = agents.as_deref().and_then(stamp_of);
-        let block = agents
-            .as_deref()
+        let (active_file, stamp) = match root.as_deref() {
+            Some(dir) => {
+                let (file, stamp) = resolve_config_file(dir);
+                (Some(file), stamp)
+            }
+            None => (None, None),
+        };
+        let block = stamp
+            .as_ref()
+            .and_then(|_| active_file.as_deref())
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|text| AgentTools::parse(&text))
             .unwrap_or_default();
@@ -69,7 +78,8 @@ impl GroupState {
             selection,
             warnings,
             shaped: block.found || env_tools.is_some() || env_disable.is_some(),
-            agents,
+            root,
+            active_file,
             stamp,
             env_tools,
             env_disable,
@@ -84,39 +94,42 @@ impl GroupState {
     }
 }
 
+fn resolve_config_file(root: &std::path::Path) -> (PathBuf, Option<(std::time::SystemTime, u64)>) {
+    let agents = root.join("AGENTS.md");
+    if let Some(stamp) = stamp_of(&agents) {
+        return (agents, Some(stamp));
+    }
+    let gemini = root.join("GEMINI.md");
+    if let Some(stamp) = stamp_of(&gemini) {
+        return (gemini, Some(stamp));
+    }
+    (agents, None)
+}
+
 fn stamp_of(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Read `WIKIFIER_TOOLS`, `WIKIFIER_DISABLE`, and the `agent-tools` block of AGENTS.md in
-/// the server's project root (`WIKIFIER_PROJECT_ROOT`, else the working directory). `Err`
-/// is an environment mistake; the server prints it and exits 2.
+/// Read `WIKIFIER_TOOLS`, `WIKIFIER_DISABLE`, and the `agent-tools` block of AGENTS.md
+/// (or GEMINI.md fallback) in the server's project root (`WIKIFIER_PROJECT_ROOT`, else the
+/// working directory). `Err` is an environment mistake; the server prints it and exits 2.
 pub fn configure() -> Result<(), String> {
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     let root = env("WIKIFIER_PROJECT_ROOT")
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
-    let state = GroupState::load(
-        root.map(|root| {
-            let a = root.join("AGENTS.md");
-            if a.is_file() {
-                a
-            } else {
-                let g = root.join("GEMINI.md");
-                if g.is_file() { g } else { a }
-            }
-        }),
-        env(TOOLS_VAR),
-        env(DISABLE_VAR),
-    )?;
+    let state = GroupState::load(root, env(TOOLS_VAR), env(DISABLE_VAR))?;
     if let Ok(mut guard) = STATE.lock() {
         *guard = Some(state);
     }
     Ok(())
 }
 
-/// Stat AGENTS.md (mtime and size) and reload it when it changed. True when the exposed
+/// Stat AGENTS.md / GEMINI.md (mtime and size) and reload when it changed. True when the exposed
 /// tool list changed, so the caller sends [`LIST_CHANGED`] before its response.
 pub fn refresh() -> bool {
     let Ok(mut guard) = STATE.lock() else {
@@ -125,15 +138,15 @@ pub fn refresh() -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    let Some(path) = state.agents.clone() else {
+    let Some(root) = state.root.clone() else {
         return false;
     };
-    let stamp = stamp_of(&path);
-    if stamp == state.stamp {
+    let (file, stamp) = resolve_config_file(&root);
+    if state.active_file.as_deref() == Some(file.as_path()) && stamp == state.stamp {
         return false;
     }
     match GroupState::load(
-        Some(path),
+        Some(root),
         state.env_tools.clone(),
         state.env_disable.clone(),
     ) {
@@ -143,6 +156,7 @@ pub fn refresh() -> bool {
             changed
         }
         Err(_) => {
+            state.active_file = Some(file);
             state.stamp = stamp;
             false
         }

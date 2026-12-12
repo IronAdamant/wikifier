@@ -540,3 +540,68 @@ fn this_repos_agents_md_examples_switch_nothing() {
         AgentTools::parse("````markdown\n```agent-tools\nwikifier: disable notes\n```\n````\n");
     assert_eq!(nested, AgentTools::default());
 }
+
+#[test]
+fn gemini_md_fallback_works_at_startup_and_mid_session() {
+    use std::io::{BufRead, BufReader};
+
+    // Startup with only GEMINI.md applies its agent-tools block.
+    let start_dir = project("gemini-start");
+    std::fs::write(
+        start_dir.join("GEMINI.md"),
+        "# Project\n\n```agent-tools\nwikifier: disable map, cycles\n```\n",
+    )
+    .unwrap();
+    let got = replies(&mcp_in(&start_dir, &[], &[INIT, LIST]));
+    assert_eq!(
+        names_of(&got[1]),
+        tools_in(&["core", "notes", "health", "status"])
+    );
+
+    // Mid-session creation of GEMINI.md (when neither file existed at startup) triggers list_changed,
+    // and creating AGENTS.md later takes precedence.
+    let live_dir = project("gemini-live");
+    let mut child = server(&live_dir, &[]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |line: &str| {
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        jsonutil::parse(line.trim()).unwrap()
+    };
+    send(INIT);
+    recv();
+    send(LIST);
+    assert_eq!(names_of(&recv()).len(), MCP_TOOLS.len());
+
+    std::fs::write(
+        live_dir.join("GEMINI.md"),
+        "```agent-tools\nwikifier: disable map\n```\n",
+    )
+    .unwrap();
+    send(LIST);
+    let notice = recv();
+    assert_eq!(
+        notice.get("method").and_then(|m| m.as_str()),
+        Some("notifications/tools/list_changed"),
+        "{notice}"
+    );
+    assert_eq!(names_of(&recv()).len(), MCP_TOOLS.len() - 3);
+
+    write_agents(&live_dir, "wikifier: disable cycles");
+    send(LIST);
+    let notice = recv();
+    assert_eq!(
+        notice.get("method").and_then(|m| m.as_str()),
+        Some("notifications/tools/list_changed"),
+        "{notice}"
+    );
+    assert_eq!(names_of(&recv()).len(), MCP_TOOLS.len() - 1);
+
+    drop(stdin);
+    child.wait().unwrap();
+}
