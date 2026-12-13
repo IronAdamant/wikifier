@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 

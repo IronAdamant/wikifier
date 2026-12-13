@@ -141,7 +141,7 @@ fn write_cards(root: &Path, paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn folder_json(prefix: &str, paths: &[String]) -> Json {
+pub(crate) fn folder_json(prefix: &str, paths: &[String]) -> Json {
     let pref = prefix.trim_matches('/');
     let mut direct = Vec::new();
     let mut dirs: BTreeMap<String, i64> = BTreeMap::new();

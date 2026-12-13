@@ -95,7 +95,9 @@ fn scope_phrase(scope: &Scope) -> String {
 }
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static LOOKUP_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[allow(clippy::missing_const_for_thread_local)]
     static REFRESHED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -176,7 +178,7 @@ fn note_lookup_only() {
 /// The one-line reply field for a call that built the map for lookups only.
 pub fn lookup_only_note() -> String {
     format!(
-        "Map built for lookups only; no documents written. {} writes library.md and file_health.",
+        "Map built in memory for lookups only; no files written. {} writes library.md and file_health.",
         crate::hints::name("update_maps", "wikifier update-maps")
     )
 }
@@ -1149,10 +1151,103 @@ pub fn load_dependencies(root: &Path, rel: &str) -> Json {
     dependency_report(root, rel, false)
 }
 
+fn missing_file_error(root: &Path, rel: &str) -> Json {
+    fail(
+        "FileNotFound",
+        format!(
+            "{rel} is not on disk under {} and not in the map. Pass a path relative to the project root; {} shows the mapped files.",
+            root.display(),
+            hints::name("list_paths", "wikifier list-paths")
+        ),
+    )
+}
+
+fn empty_file_error() -> Json {
+    fail(
+        "ValueError",
+        "file is required: pass a project-relative path such as src/main.rs",
+    )
+}
+
+fn render_dependency_report(
+    rel: &str,
+    view: &cache::DependencyView,
+    full: bool,
+    cycled: &BTreeSet<(String, String)>,
+) -> Json {
+    let internal: Vec<Json> = view
+        .internal
+        .iter()
+        .map(|edge| {
+            edge_record(
+                edge,
+                full,
+                cycled.contains(&(rel.to_string(), edge.path.clone())),
+            )
+        })
+        .collect();
+    let mut pairs = vec![
+        ("file", Json::String(rel.into())),
+        (
+            "detail",
+            Json::String(if full { "full" } else { "compact" }.into()),
+        ),
+        ("internal", Json::Array(internal.clone())),
+        (
+            "external",
+            Json::Array(view.external.iter().cloned().map(Json::String).collect()),
+        ),
+        (
+            "needs_review",
+            Json::Array(
+                view.unresolved
+                    .iter()
+                    .cloned()
+                    .map(|(raw, line, reason)| {
+                        Json::obj(vec![
+                            ("raw", Json::String(raw)),
+                            ("line", Json::Int(line)),
+                            ("reason", Json::String(reason)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ];
+    if full {
+        pairs.push(("imports", Json::Array(internal)));
+    }
+    ok(pairs)
+}
+
 pub fn dependency_report(root: &Path, rel: &str, full: bool) -> Json {
     let _ = crate::legacy_cache::import_if_empty(root);
     let rel = scope::rel_arg(root, rel);
     let rel = rel.as_str();
+    if rel.is_empty() {
+        return empty_file_error();
+    }
+    if crate::ephemeral::is_unopted_empty(root) {
+        let map = match crate::ephemeral::EphemeralMap::build(root) {
+            Ok(map) => map,
+            Err(err) => return err,
+        };
+        note_lookup_only();
+        if !map.contains(rel) {
+            return if root.join(rel).exists() {
+                fail("NotInMap", not_in_map_note(root, rel))
+            } else {
+                missing_file_error(root, rel)
+            };
+        }
+        let view = map.dependency_view(rel);
+        let cycled = if full {
+            cycle_pairs_from(&map.edges)
+        } else {
+            BTreeSet::new()
+        };
+        return render_dependency_report(rel, &view, full, &cycled);
+    }
     if let Some(err) = unknown_file(root, rel, true) {
         return err;
     }
@@ -1163,49 +1258,7 @@ pub fn dependency_report(root: &Path, rel: &str, full: bool) -> Json {
             } else {
                 BTreeSet::new()
             };
-            let internal: Vec<Json> = view
-                .internal
-                .iter()
-                .map(|edge| {
-                    edge_record(
-                        edge,
-                        full,
-                        cycled.contains(&(rel.to_string(), edge.path.clone())),
-                    )
-                })
-                .collect();
-            let mut pairs = vec![
-                ("file", Json::String(rel.into())),
-                (
-                    "detail",
-                    Json::String(if full { "full" } else { "compact" }.into()),
-                ),
-                ("internal", Json::Array(internal.clone())),
-                (
-                    "external",
-                    Json::Array(view.external.iter().cloned().map(Json::String).collect()),
-                ),
-                (
-                    "needs_review",
-                    Json::Array(
-                        view.unresolved
-                            .iter()
-                            .cloned()
-                            .map(|(raw, line, reason)| {
-                                Json::obj(vec![
-                                    ("raw", Json::String(raw)),
-                                    ("line", Json::Int(line)),
-                                    ("reason", Json::String(reason)),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-            ];
-            if full {
-                pairs.push(("imports", Json::Array(internal)));
-            }
-            ok(pairs)
+            render_dependency_report(rel, &view, full, &cycled)
         }
         Err(e) => fail("CacheError", e),
     }
@@ -1243,6 +1296,31 @@ pub fn load_dependents(root: &Path, rel: &str) -> Json {
     let _ = crate::legacy_cache::import_if_empty(root);
     let rel = scope::rel_arg(root, rel);
     let rel = rel.as_str();
+    if rel.is_empty() {
+        return empty_file_error();
+    }
+    if crate::ephemeral::is_unopted_empty(root) {
+        let map = match crate::ephemeral::EphemeralMap::build(root) {
+            Ok(map) => map,
+            Err(err) => return err,
+        };
+        note_lookup_only();
+        if !map.contains(rel) {
+            return if root.join(rel).exists() {
+                fail("NotInMap", not_in_map_note(root, rel))
+            } else {
+                missing_file_error(root, rel)
+            };
+        }
+        let srcs = map.dependents(rel);
+        return ok(vec![
+            ("file", Json::String(rel.into())),
+            (
+                "dependents",
+                Json::Array(srcs.into_iter().map(Json::String).collect()),
+            ),
+        ]);
+    }
     if let Some(err) = unknown_file(root, rel, true) {
         return err;
     }
@@ -1263,11 +1341,23 @@ pub fn list_paths(root: &Path, prefix: &str) -> Json {
 }
 
 pub fn list_paths_at(root: &Path, prefix: &str, depth: i64, max_files: Option<usize>) -> Json {
-    if let Err(err) = ensure_map(root) {
-        return err;
-    }
-    let mut paths = cache::list_prefix(root, prefix).unwrap_or_default();
+    let _ = crate::legacy_cache::import_if_empty(root);
     let pref = prefix.trim_matches('/');
+    let mut paths = if crate::ephemeral::is_unopted_empty(root) {
+        let all = match crate::ephemeral::collect_paths(root) {
+            Ok(all) => all,
+            Err(err) => return err,
+        };
+        note_lookup_only();
+        all.into_iter()
+            .filter(|line| pref.is_empty() || line == pref || line.starts_with(&format!("{pref}/")))
+            .collect()
+    } else {
+        if let Err(err) = ensure_map(root) {
+            return err;
+        }
+        cache::list_prefix(root, prefix).unwrap_or_default()
+    };
     if paths.is_empty() && !pref.is_empty() {
         return fail("NotInMap", not_in_map_note(root, pref));
     }
@@ -1385,16 +1475,33 @@ pub fn session_bootstrap_with(root: &Path, directory: Option<&str>, all_alerts: 
         ]);
     }
     let legacy_warning = crate::legacy_cache::import_if_empty(root).ok().flatten();
-    if cache::all_paths(root).is_empty() {
-        let built = update_maps(root);
-        if built.get("success").and_then(|s| s.as_bool()) != Some(true) {
-            return built;
+    let unopted_ephemeral = crate::ephemeral::is_unopted_empty(root);
+    let (mut file_names, map_index) = if unopted_ephemeral {
+        let mut names: Vec<String> = scope::collect(root, &scope)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| scope::rel_of(root, p))
+            .collect();
+        names.sort();
+        names.dedup();
+        note_lookup_only();
+        let card = crate::maps_out::folder_json("", &names);
+        (names, card)
+    } else {
+        if cache::all_paths(root).is_empty() {
+            let built = update_maps(root);
+            if built.get("success").and_then(|s| s.as_bool()) != Some(true) {
+                return built;
+            }
         }
-    }
-    if artifacts::folder_card(root, "").is_none() && !cache::all_paths(root).is_empty() {
-        let _ = crate::maps_out::write(root);
-    }
-    let mut file_names = cache::all_paths(root);
+        if artifacts::folder_card(root, "").is_none() && !cache::all_paths(root).is_empty() {
+            let _ = crate::maps_out::write(root);
+        }
+        let card = artifacts::folder_card(root, "")
+            .and_then(|text| crate::jsonutil::parse(&text).ok())
+            .unwrap_or_else(|| Json::obj(vec![]));
+        (cache::all_paths(root), card)
+    };
     let mut rows = artifacts::read_health(root);
     if let Some(dir) = directory
         .map(|d| d.trim_matches('/'))
@@ -1413,9 +1520,6 @@ pub fn session_bootstrap_with(root: &Path, directory: Option<&str>, all_alerts: 
         .get("modularity")
         .cloned()
         .unwrap_or(Json::obj(vec![]));
-    let map_index = artifacts::folder_card(root, "")
-        .and_then(|text| crate::jsonutil::parse(&text).ok())
-        .unwrap_or_else(|| Json::obj(vec![]));
     let mut value = ok(vec![
         ("version", Json::String(VERSION.into())),
         (
@@ -1713,6 +1817,28 @@ fn modularity_summary(root: &Path, alerts: &[crate::drift::Alert], all: bool) ->
 }
 
 pub fn check_changes(root: &Path) -> Json {
+    if crate::ephemeral::is_unopted_empty(root)
+        && artifacts::read_health(root).is_empty()
+        && scope::read_path_list(root, "monitored_paths.txt").is_empty()
+    {
+        let scope = scope::detect(root);
+        if scope.container {
+            return ok(vec![
+                ("dirty_total", Json::Int(0)),
+                ("map_complete", Json::Bool(false)),
+                ("scope", scope_json(&scope)),
+                ("files", Json::Array(vec![])),
+            ]);
+        }
+        return ok(vec![
+            ("dirty_total", Json::Int(0)),
+            ("changes_detected", Json::Int(0)),
+            ("files", Json::Array(vec![])),
+            ("scope", scope_json(&scope)),
+            ("modularity_alerts", Json::Int(0)),
+            ("note", Json::String(NOTHING_CHANGED.into())),
+        ]);
+    }
     let _lock = match lock_or_fail(root) {
         Ok(lock) => lock,
         Err(err) => return err,
@@ -1929,15 +2055,33 @@ pub fn prepare_edit(root: &Path, file: &str) -> Json {
     let rel = scope::rel_arg(root, file);
     let rel = rel.as_str();
     let _ = crate::legacy_cache::import_if_empty(root);
-    if let Some(err) = unknown_file(root, rel, false) {
-        return err;
+    if rel.is_empty() {
+        return empty_file_error();
     }
-    let deps = cache::load_dependencies(root, rel).unwrap_or_default();
-    let importers = cache::load_dependents(root, rel).unwrap_or_default();
+    let (deps, importers, in_map) = if crate::ephemeral::is_unopted_empty(root) {
+        let map = match crate::ephemeral::EphemeralMap::build(root) {
+            Ok(map) => map,
+            Err(err) => return err,
+        };
+        note_lookup_only();
+        let in_map = map.contains(rel);
+        if !in_map && !root.join(rel).exists() {
+            return missing_file_error(root, rel);
+        }
+        (map.dependencies(rel), map.dependents(rel), in_map)
+    } else {
+        if let Some(err) = unknown_file(root, rel, false) {
+            return err;
+        }
+        (
+            cache::load_dependencies(root, rel).unwrap_or_default(),
+            cache::load_dependents(root, rel).unwrap_or_default(),
+            cache::all_paths(root).iter().any(|p| p == rel),
+        )
+    };
     let row = artifacts::read_health(root)
         .into_iter()
         .find(|r| r.file == rel);
-    let in_map = cache::all_paths(root).iter().any(|p| p == rel);
     let mut value = ok(vec![
         ("file", Json::String(rel.into())),
         (
@@ -2133,7 +2277,7 @@ fn wiki_verdict(
         return WikiVerdict { issues, warning };
     }
     for sym in &symbols.names {
-        if !wiki.contains(sym) {
+        if !crate::symbols::wiki_mentions_symbol(wiki, sym) {
             issues.push(format!("undocumented_new_symbols: {sym}"));
         }
     }
@@ -2247,6 +2391,44 @@ fn public_symbols(path: &Path) -> SymbolScan {
     if ext == "rs" {
         return SymbolScan {
             names: crate::parse::rust_public_symbols(&text),
+            warning,
+            extractor: true,
+        };
+    }
+    if ext == "go" {
+        return SymbolScan {
+            names: crate::symbols::go_public_symbols(&text),
+            warning,
+            extractor: true,
+        };
+    }
+    if ext == "c" {
+        return SymbolScan {
+            names: crate::symbols::c_public_symbols(&text),
+            warning,
+            extractor: true,
+        };
+    }
+    if matches!(
+        ext.as_str(),
+        "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx"
+    ) {
+        return SymbolScan {
+            names: crate::symbols::cpp_public_symbols(&text),
+            warning,
+            extractor: true,
+        };
+    }
+    if ext == "cs" {
+        return SymbolScan {
+            names: crate::symbols::csharp_public_symbols(&text),
+            warning,
+            extractor: true,
+        };
+    }
+    if ext == "java" {
+        return SymbolScan {
+            names: crate::symbols::java_public_symbols(&text),
             warning,
             extractor: true,
         };
@@ -2424,18 +2606,46 @@ pub fn cycles(root: &Path) -> Json {
 }
 
 pub fn cycles_view(root: &Path, analysis: bool, max_items: Option<usize>) -> Json {
+    let _ = crate::legacy_cache::import_if_empty(root);
+    if crate::ephemeral::is_unopted_empty(root) {
+        let map = match crate::ephemeral::EphemeralMap::build(root) {
+            Ok(map) => map,
+            Err(err) => return err,
+        };
+        note_lookup_only();
+        return cycles_from_edges(
+            &map.edges,
+            |files| map.edge_meta(files),
+            analysis,
+            max_items,
+        );
+    }
     if let Err(err) = ensure_map(root) {
         return err;
     }
     let edges = cache::edges(root);
+    cycles_from_edges(&edges, |files| edge_meta(root, files), analysis, max_items)
+}
+
+fn cycles_from_edges<F>(
+    edges: &BTreeSet<(String, String)>,
+    load_meta: F,
+    analysis: bool,
+    max_items: Option<usize>,
+) -> Json
+where
+    F: FnOnce(
+        std::iter::Flatten<std::slice::Iter<'_, Vec<String>>>,
+    ) -> BTreeMap<(String, String), cache::InternalEdge>,
+{
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (src, dst) in &edges {
+    for (src, dst) in edges {
         graph.entry(src.clone()).or_default().push(dst.clone());
         graph.entry(dst.clone()).or_default();
     }
     let sccs = tarjan(&graph);
     let cyclic: Vec<Vec<String>> = sccs.into_iter().filter(|c| c.len() > 1).collect();
-    let meta = edge_meta(root, cyclic.iter().flatten());
+    let meta = load_meta(cyclic.iter().flatten());
     let value = ok(vec![
         ("count", Json::Int(cyclic.len() as i64)),
         (
@@ -2526,9 +2736,12 @@ fn edge_meta<'a>(
 }
 
 fn cycle_pairs(root: &Path) -> BTreeSet<(String, String)> {
-    let edges = cache::edges(root);
+    cycle_pairs_from(&cache::edges(root))
+}
+
+fn cycle_pairs_from(edges: &BTreeSet<(String, String)>) -> BTreeSet<(String, String)> {
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (src, dst) in &edges {
+    for (src, dst) in edges {
         graph.entry(src.clone()).or_default().push(dst.clone());
         graph.entry(dst.clone()).or_default();
     }
@@ -2618,19 +2831,27 @@ fn tarjan(graph: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
 }
 
 pub fn verify_wikis(root: &Path) -> Json {
-    verify_wikis_under(root, None, None)
+    verify_wikis_under(root, None, None, false)
 }
 
-fn verify_wikis_under(root: &Path, prefix: Option<&str>, limit: Option<usize>) -> Json {
-    let rows = artifacts::read_health(root);
+fn verify_wikis_under(
+    root: &Path,
+    prefix: Option<&str>,
+    limit: Option<usize>,
+    include_entropy: bool,
+) -> Json {
+    let all_rows = artifacts::read_health(root);
     let prefix = prefix
         .map(|p| p.trim_matches('/'))
         .filter(|p| !p.is_empty());
     let mut checked = 0i64;
     let mut failed = Vec::new();
     let mut failing_total = 0i64;
+    let mut failed_symbol_rot = 0usize;
+    let mut table_pipe_count = 0usize;
+    let mut checked_wikis: Vec<(String, String)> = Vec::new();
     let mut warnings = Vec::new();
-    for row in rows {
+    for row in &all_rows {
         if !is_green(&row.status) {
             continue;
         }
@@ -2653,15 +2874,22 @@ fn verify_wikis_under(root: &Path, prefix: Option<&str>, limit: Option<usize>) -
         if let Some(warning) = &symbols.warning {
             warnings.push(format!("{}: {warning}", row.file));
         }
-        let verdict = wiki_verdict(&symbols, &wiki, Some(&row), &wiki_path);
+        let mut verdict = wiki_verdict(&symbols, &wiki, Some(row), &wiki_path);
         if let Some(warning) = verdict.warning {
             warnings.push(format!("{}: {warning}", row.file));
         }
         if !verdict.issues.is_empty() {
+            failed_symbol_rot += 1;
+        }
+        let pipe_issues = crate::wiki_hygiene::table_pipe_issues(&wiki);
+        table_pipe_count += pipe_issues.len();
+        verdict.issues.extend(pipe_issues);
+        checked_wikis.push((row.file.clone(), wiki));
+        if !verdict.issues.is_empty() {
             failing_total += 1;
             if limit.map(|max| failed.len() < max).unwrap_or(true) {
                 failed.push(Json::obj(vec![
-                    ("file", Json::String(row.file)),
+                    ("file", Json::String(row.file.clone())),
                     (
                         "issues",
                         Json::Array(verdict.issues.into_iter().map(Json::String).collect()),
@@ -2670,28 +2898,69 @@ fn verify_wikis_under(root: &Path, prefix: Option<&str>, limit: Option<usize>) -
             }
         }
     }
+    let duplicates = crate::wiki_hygiene::cross_wiki_duplicates(&checked_wikis);
+    for dup in &duplicates {
+        warnings.push(format!(
+            "cross_wiki_duplication: {} <-> {} (jaccard={:.3})",
+            dup.file_a, dup.file_b, dup.jaccard
+        ));
+    }
+    let duplicate_total = duplicates.len();
+    let shown_dups: Vec<Json> = duplicates
+        .iter()
+        .take(limit.unwrap_or(duplicates.len()))
+        .map(|dup| {
+            Json::obj(vec![
+                ("file_a", Json::String(dup.file_a.clone())),
+                ("file_b", Json::String(dup.file_b.clone())),
+                ("jaccard", Json::Float(dup.jaccard)),
+                ("shared_shingles", Json::Int(dup.shared_shingles as i64)),
+            ])
+        })
+        .collect();
     let warning_json = Json::Array(warnings.into_iter().map(Json::String).collect());
-    if failing_total == 0 {
+    let mut value = if failing_total == 0 {
         ok(vec![
             ("checked", Json::Int(checked)),
             ("failed", Json::Array(vec![])),
             ("failing_count", Json::Int(0)),
+            ("table_pipe_issues", Json::Int(table_pipe_count as i64)),
+            ("duplicates", Json::Array(shown_dups)),
+            ("duplicate_count", Json::Int(duplicate_total as i64)),
             ("warnings", warning_json),
         ])
     } else {
+        let err_msg = if failed_symbol_rot == 0 && table_pipe_count > 0 {
+            "one or more Green wikis have unescaped Markdown table pipes"
+        } else {
+            "one or more Green wikis miss public symbols"
+        };
         Json::obj(vec![
             ("success", Json::Bool(false)),
-            (
-                "error",
-                Json::String("one or more Green wikis miss public symbols".into()),
-            ),
+            ("error", Json::String(err_msg.into())),
             ("error_type", Json::String("WikiVerificationError".into())),
             ("checked", Json::Int(checked)),
             ("failed", Json::Array(failed)),
             ("failing_count", Json::Int(failing_total)),
+            ("table_pipe_issues", Json::Int(table_pipe_count as i64)),
+            ("duplicates", Json::Array(shown_dups)),
+            ("duplicate_count", Json::Int(duplicate_total as i64)),
             ("warnings", warning_json),
         ])
+    };
+    if include_entropy {
+        value.insert(
+            "entropy",
+            crate::wiki_hygiene::entropy_summary(
+                root,
+                &all_rows,
+                failed_symbol_rot,
+                table_pipe_count,
+                duplicate_total,
+            ),
+        );
     }
+    value
 }
 
 pub fn record_changes(root: &Path, reason_lines: &[String], default_reason: Option<&str>) -> Json {
@@ -2948,6 +3217,16 @@ struct GitChange {
     deleted: bool,
 }
 
+fn git_readonly(root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(root)
+        .stdin(std::process::Stdio::null());
+    cmd
+}
+
 /// The commit subjects that touched each path in `since` (a range `A..B`, or a single ref
 /// meaning `ref..HEAD`), oldest first, joined with "; ". Renames are read as a delete and an add.
 fn commit_subjects(root: &Path, since: Option<&str>) -> Result<BTreeMap<String, String>, String> {
@@ -2959,8 +3238,8 @@ fn commit_subjects(root: &Path, since: Option<&str>) -> Result<BTreeMap<String, 
     } else {
         format!("{since}..HEAD")
     };
-    let out = std::process::Command::new("git")
-        .args(["-C", &root.display().to_string(), "log", "--no-renames"])
+    let out = git_readonly(root)
+        .args(["log", "--no-renames"])
         .args(["--reverse", "--format=%x01%s", "--name-only", &range])
         .output()
         .map_err(|e| e.to_string())?;
@@ -2996,11 +3275,10 @@ fn commit_subjects(root: &Path, since: Option<&str>) -> Result<BTreeMap<String, 
 }
 
 fn git_changes(root: &Path, since: Option<&str>) -> Result<Vec<GitChange>, String> {
-    let root_s = root.display().to_string();
     if let Some(range) = since.filter(|s| s.contains("..")) {
         // A merge: exactly the files that range changed; the working tree is not consulted.
-        let diff = std::process::Command::new("git")
-            .args(["-C", &root_s, "diff", "--name-status", range])
+        let diff = git_readonly(root)
+            .args(["diff", "--name-status", range])
             .output()
             .map_err(|e| e.to_string())?;
         if !diff.status.success() {
@@ -3012,16 +3290,16 @@ fn git_changes(root: &Path, since: Option<&str>) -> Result<Vec<GitChange>, Strin
         return Ok(parse_name_status(&String::from_utf8_lossy(&diff.stdout)));
     }
     if let Some(since) = since {
-        let diff = std::process::Command::new("git")
-            .args(["-C", &root_s, "diff", "--name-status", since])
+        let diff = git_readonly(root)
+            .args(["diff", "--name-status", since])
             .output()
             .map_err(|e| e.to_string())?;
         if !diff.status.success() {
             return Err("git is not available or this directory is not a repository".into());
         }
         let mut out = parse_name_status(&String::from_utf8_lossy(&diff.stdout));
-        let untracked = std::process::Command::new("git")
-            .args(["-C", &root_s, "ls-files", "--others", "--exclude-standard"])
+        let untracked = git_readonly(root)
+            .args(["ls-files", "--others", "--exclude-standard"])
             .output()
             .map_err(|e| e.to_string())?;
         if untracked.status.success() {
@@ -3037,8 +3315,8 @@ fn git_changes(root: &Path, since: Option<&str>) -> Result<Vec<GitChange>, Strin
         }
         return Ok(out);
     }
-    let status = std::process::Command::new("git")
-        .args(["-C", &root_s, "status", "--porcelain", "-uall"])
+    let status = git_readonly(root)
+        .args(["status", "--porcelain", "-uall"])
         .output()
         .map_err(|e| e.to_string())?;
     if !status.status.success() {
@@ -3253,29 +3531,79 @@ pub fn heal_stubs(root: &Path, min_len: usize, dry_run: bool) -> Json {
     };
     let mut rows = artifacts::read_health(root);
     let mut healed = 0i64;
+    let mut verified_count = 0i64;
+    let mut unchecked_count = 0i64;
+    let mut rejected = Vec::new();
+    let mut healed_files = Vec::new();
     for row in &mut rows {
         if row.reason != "Initial stub" {
             continue;
         }
-        let wiki = crate::wiki_files::read_wiki(root, &row.file).1;
-        if wiki.trim().len() >= min_len {
-            if !dry_run {
-                row.status = "🟢 Green".into();
-                row.reason = "healed stub".into();
-                row.verification = "verified".into();
-                row.last_updated = local_stamp();
-            }
-            healed += 1;
+        let (found_wiki, wiki) = crate::wiki_files::read_wiki(root, &row.file);
+        if wiki.trim().len() < min_len {
+            continue;
         }
+        let path = root.join(&row.file);
+        if !path.is_file() {
+            continue;
+        }
+        let wiki_path = found_wiki.unwrap_or_else(|| root.join(format!("{}.wiki.md", row.file)));
+        let symbols = public_symbols(&path);
+        let verdict = wiki_verdict(&symbols, &wiki, Some(row), &wiki_path);
+        if !verdict.issues.is_empty() {
+            rejected.push(Json::obj(vec![
+                ("file", Json::String(row.file.clone())),
+                (
+                    "issues",
+                    Json::Array(verdict.issues.into_iter().map(Json::String).collect()),
+                ),
+            ]));
+            continue;
+        }
+        let verification = if symbols.extractor {
+            verified_count += 1;
+            "verified"
+        } else {
+            unchecked_count += 1;
+            "unchecked"
+        };
+        if !dry_run {
+            row.status = "🟢 Green".into();
+            row.reason = "healed stub".into();
+            row.verification = verification.into();
+            row.last_updated = local_stamp();
+            row.source_hash = file_sha256_prefixed(&path).unwrap_or_default();
+            row.public_symbols = symbols.names.join("\n");
+            row.wiki_hash = if wiki_path.is_file() {
+                file_sha256_prefixed(&wiki_path).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            row.source_mtime_ns = cache::stat_ns(&path)
+                .map(|(mtime, _)| mtime.to_string())
+                .unwrap_or_default();
+            row.changed_lines.clear();
+            healed_files.push(row.file.clone());
+        }
+        healed += 1;
     }
     if healed > 0 && !dry_run {
         if let Err(err) = artifacts::write_health(root, &rows) {
             return fail("HealthError", err);
         }
+        for rel in &healed_files {
+            crate::drift::save_baseline(root, rel);
+            drop_pending_line(root, rel);
+        }
     }
+    let rejected_count = rejected.len() as i64;
     ok(vec![
         ("healed_count", Json::Int(healed)),
         ("changed", Json::Int(if dry_run { 0 } else { healed })),
+        ("verified_count", Json::Int(verified_count)),
+        ("unchecked_count", Json::Int(unchecked_count)),
+        ("rejected_count", Json::Int(rejected_count)),
+        ("rejected", Json::Array(rejected)),
         ("dry_run", Json::Bool(dry_run)),
     ])
 }
@@ -4713,7 +5041,7 @@ pub(crate) fn dispatch_main(
                 .map(|s| s.to_string())
                 .or_else(|| positional.first().filter(|s| !s.is_empty()).cloned());
             let limit = Cap::from_flags(flags, &["limit"]).max();
-            verify_wikis_under(root, prefix.as_deref(), limit)
+            verify_wikis_under(root, prefix.as_deref(), limit, flag_on(flags, "entropy"))
         }
         "autonomous-status" | "readiness" => {
             let scope = scope::detect(root);
@@ -4751,7 +5079,14 @@ pub(crate) fn dispatch_main(
             ),
         ]),
         "get_file_wiki" => {
-            if let Some(err) = unknown_file(root, file, false) {
+            if crate::ephemeral::is_unopted_empty(root) {
+                if file.is_empty() {
+                    return empty_file_error();
+                }
+                if !root.join(file).exists() {
+                    return missing_file_error(root, file);
+                }
+            } else if let Some(err) = unknown_file(root, file, false) {
                 return err;
             }
             let (path, wiki) = crate::wiki_files::read_wiki(root, file);
@@ -4825,8 +5160,23 @@ pub(crate) fn dispatch_main(
             let files: Vec<Json> = artifacts::read_health(root)
                 .into_iter()
                 .filter(|r| {
-                    r.reason == "Initial stub"
-                        && crate::wiki_files::read_wiki(root, &r.file).1.trim().len() >= min
+                    if r.reason != "Initial stub" {
+                        return false;
+                    }
+                    let (found_wiki, wiki) = crate::wiki_files::read_wiki(root, &r.file);
+                    if wiki.trim().len() < min {
+                        return false;
+                    }
+                    let path = root.join(&r.file);
+                    if !path.is_file() {
+                        return false;
+                    }
+                    let wiki_path =
+                        found_wiki.unwrap_or_else(|| root.join(format!("{}.wiki.md", r.file)));
+                    let symbols = public_symbols(&path);
+                    wiki_verdict(&symbols, &wiki, Some(r), &wiki_path)
+                        .issues
+                        .is_empty()
                 })
                 .map(|r| Json::String(r.file))
                 .collect();

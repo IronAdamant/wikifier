@@ -4,6 +4,11 @@
 
 use std::collections::BTreeSet;
 
+pub use crate::symbols_polyglot::{
+    c_public_symbols, cpp_public_symbols, csharp_public_symbols, go_public_symbols,
+    java_public_symbols, wiki_mentions_symbol,
+};
+
 /// `__all__` when it is a literal list or tuple (including `+=`), otherwise
 /// top-level `def` / `async def` / `class` names that do not start with `_`.
 pub fn python_public_symbols(text: &str) -> Vec<String> {

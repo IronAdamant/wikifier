@@ -88,6 +88,7 @@ fn main() -> ExitCode {
             || a == "--no-map"
             || a == "--from-commits"
             || a == "--add-uncovered"
+            || a == "--entropy"
         {
             flags.insert(a.trim_start_matches('-').to_string(), "true".into());
             i += 1;
@@ -282,7 +283,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "healable-stubs" => ("healable-stubs [--min-wiki-length N]", "List Initial stubs that heal-stubs would promote."),
         "healing-stats" => ("healing-stats", "Counts of Initial stubs and healed rows."),
         "stale-wikis" => ("stale-wikis [--limit N]", "Files with a wiki whose source changed since mark-green."),
-        "verify-wikis" => ("verify-wikis [DIR] [--limit N]", "Re-check every Green wiki against its code; exit 1 if any fail."),
+        "verify-wikis" => ("verify-wikis [DIR] [--limit N] [--entropy]", "Re-check every Green wiki against its code, table pipes (#188), and cross-wiki duplication; --entropy adds the 6-entropy-vector summary; exit 1 if any fail."),
         "prune-barrels" => ("prune-barrels [DAYS] [--max-age-days N] [--dry-run]", "Delete barrel records older than the age limit; --dry-run only counts them."),
         "cache-status" => ("cache-status", "The cache backend and the mapped file count."),
         "autonomous-status" => ("autonomous-status", "Readiness and scope; exit 2 on a scope error."),

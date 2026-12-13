@@ -1,6 +1,6 @@
 # Wikifier Agent Protocol v0.7
 
-**Package 5.9.0** (live version: `wikifier --version`, from `Cargo.toml`) · **Status:** active, supersedes v0.6 · **Scope:** agent-to-agent codebase wiki for token-efficient lookup. Not a human docs product, not an issue tracker.
+**Package 5.10.0** (live version: `wikifier --version`, from `Cargo.toml`) · **Status:** active, supersedes v0.6 · **Glossary:** `GLOSSARY.md` · **Scope:** agent-to-agent codebase wiki for token-efficient lookup. Not a human docs product, not an issue tracker.
 
 This file is the contract for any agent operating Wikifier. Part 1 is all you need day to day; Part 2 is reference. In the Wikifier repository, `AGENTS.md` is the entry point and points here.
 
@@ -67,7 +67,7 @@ wikifier: tools core
 ### Paste into new sessions
 
 ```
-You are operating inside a Wikifier-managed codebase (Agent Protocol v0.7, package 5.9.0).
+You are operating inside a Wikifier-managed codebase (Agent Protocol v0.7, package 5.10.0).
 It is an agent-to-agent wiki: look things up (health, file wikis, deps) instead of re-reading sources.
 
 SELECTIVE WORK: only update 🔴 Red and actionable 🟡 Yellow files; never re-wiki 🟢 Green files;
@@ -113,7 +113,7 @@ Each action has `file`, `kind`, `value`, `threshold`, and `reason`. A crate root
 
 ### Wiki verification (mark_green)
 
-`mark_green` compares the file's public symbols (Python: `__all__` or top-level public functions/classes; JS/TS: exports; Rust: unrestricted `pub` items, impl methods, and trait-impl items) with those recorded at the previous mark-green, and refuses (`error_type: "WikiVerificationError"`, `issues[]`) when:
+`mark_green` compares the file's public symbols (Python: `__all__` or top-level public functions/classes; JS/TS: exports; Rust: unrestricted `pub` items, impl methods, and trait-impl items; Go: exported uppercase declarations; C/C++: non-`static` top-level/namespace functions, types, typedefs/aliases, and `public:` class/struct members; C# and Java: `public` types and members) with those recorded at the previous mark-green using identifier-boundary token matching, and refuses (`error_type: "WikiVerificationError"`, `issues[]`) when:
 
 | Issue code | Meaning |
 |---|---|
@@ -179,7 +179,7 @@ Mutations take an advisory project lock (`.wikifier_staging/.lock`, a create-new
 | `session-bootstrap`, `check-changes`, `suggest-next [--json]` | core loop |
 | `prepare-edit F`, `record-change F WHY [--no-map]`, `mark-green F [WHY] [--force]`, `record-deletion F [WHY]` | per-file loop |
 | `record-changes [-r PATH=WHY]… [--reasons FILE] [--default WHY] [--only P]… [--since REF] [--green] [--dry-run]` | batch loop (git) |
-| `verify-wikis [DIR]` | re-check Green wikis against the code (exit 1 if any fail). `[DIR]` limits the check to that file or directory |
+| `verify-wikis [DIR] [--limit N] [--entropy]` | re-check Green wikis against the code, Markdown table pipes (`#188`), and cross-wiki Jaccard duplication (exit 1 if any fail). `--entropy` adds the `#18` 6-entropy-vector summary (`rot`, `bleed`, `leak`, `sprawl`, `decay`, `scar_tissue`) |
 | `dependencies F [--full]`, `dependents F`, `cycles [--json]`, `why-file F`, `search-journal [TEXT] [--file F]` | lookup. `--file` limits the journal search to that path |
 | `update-maps [--full] [--directory D] [--max-files N] [--stream]` | dependency map |
 | `health [--summary\|--json]`, `validate`, `cache-status`, `autonomous-status` | status |

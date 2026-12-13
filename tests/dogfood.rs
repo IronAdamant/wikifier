@@ -306,6 +306,7 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
         "tests/robustness.rs",
         "tests/round3.rs",
         "tests/rust_reexports.rs",
+        "tests/section2_evolution.rs",
         "tests/skip_maps.rs",
         "tests/speed_paths.rs",
         "tests/tool_groups.rs",

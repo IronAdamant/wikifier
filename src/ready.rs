@@ -59,8 +59,7 @@ pub fn ready(root: &Path) -> Json {
             fit(vec![
                 (
                     0,
-                    "no map yet; the first dependents, dependencies, cycles or list_paths call builds it"
-                        .to_string(),
+                    "no map yet; lookups run in memory without writing files".to_string(),
                 ),
                 (1, format!("scope: {}", scope_text(&sc))),
             ]),

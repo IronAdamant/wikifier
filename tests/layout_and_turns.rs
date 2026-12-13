@@ -204,7 +204,9 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
     if !has_git() {
         return;
     }
-    // Contained: one line covers everything.
+    // Contained: durability split — `.gitignore` is untouched and ONLY rebuildable
+    // `/.wikifier/staging/` is registered in `.git/info/exclude`, leaving durable
+    // `.wikifier/journal/`, `file_health.json`, `map_paths.txt`, etc. Git-trackable.
     let root = scratch("gi-contained");
     git(&root, &["init", "-q"]);
     write(&root, ".gitignore", "*.pyc\n");
@@ -212,18 +214,41 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
     let value = init(&root, &[]);
     assert!(success(&value), "{value}");
     let ignore = fs::read_to_string(root.join(".gitignore")).unwrap();
-    assert!(ignore.starts_with("*.pyc\n"), "{ignore}");
-    assert!(ignore.contains("# >>> wikifier state"), "{ignore}");
-    assert!(ignore.contains("\n/.wikifier/\n"), "{ignore}");
+    assert_eq!(
+        ignore, "*.pyc\n",
+        "contained init must not modify .gitignore"
+    );
+    let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("# >>> wikifier state"), "{exclude}");
+    assert!(exclude.contains("\n/.wikifier/staging/\n"), "{exclude}");
+    assert!(!exclude.contains("\n/.wikifier/\n"), "{exclude}");
+    assert_eq!(
+        value
+            .get("gitignore")
+            .and_then(|g| g.get("file"))
+            .and_then(|v| v.as_str()),
+        Some(".git/info/exclude"),
+        "{value}"
+    );
     let status = git(&root, &["status", "--porcelain", "--untracked-files=all"]);
-    assert!(!status.contains(".wikifier"), "{status}");
-    // Re-running init leaves the block alone.
+    assert!(
+        !status.contains(".wikifier/staging"),
+        "staging must be excluded: {status}"
+    );
+    assert!(
+        status.contains(".wikifier/map_paths.txt") && status.contains(".wikifier/file_health.md"),
+        "durable .wikifier/ state must stay Git-trackable: {status}"
+    );
+    // Re-running init leaves the exclude block alone.
     let again = init(&root, &[]);
     assert_eq!(
         again.get("gitignore"),
         Some(&Json::String("block_present".into()))
     );
-    assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), ignore);
+    assert_eq!(
+        fs::read_to_string(root.join(".git/info/exclude")).unwrap(),
+        exclude
+    );
     let _ = fs::remove_dir_all(&root);
 
     // Root layout: only the files git neither tracks nor ignores yet.

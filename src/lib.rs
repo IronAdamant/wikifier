@@ -8,6 +8,7 @@ mod cache_commit;
 mod cycle_report;
 mod daemon_svc;
 mod drift;
+mod ephemeral;
 mod export_sigs;
 mod fresh;
 mod git_index;
@@ -29,9 +30,11 @@ pub mod ready;
 pub mod scope;
 pub mod sha256;
 pub mod symbols;
+mod symbols_polyglot;
 pub mod text_out;
 pub mod timeutil;
 mod wiki_files;
+mod wiki_hygiene;
 mod worktree;
 
 pub use api::{

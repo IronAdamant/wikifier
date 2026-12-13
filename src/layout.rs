@@ -13,7 +13,10 @@
 //! files in the root keeps working unchanged. `init` picks the layout once (see
 //! [`init_choice`]).
 //!
-//! [`ensure_gitignore`] is the marked `.gitignore` block `init` adds in a git work tree.
+//! [`ensure_gitignore`] registers rebuildable `.wikifier/staging/` in `.git/info/exclude`
+//! for the contained layout (leaving durable `.wikifier/journal/`, `file_health.json`,
+//! `map_paths.txt`, and `*.wiki.md` Git-trackable), or adds a marked `.gitignore` block
+//! for legacy root-layout projects.
 
 use std::collections::HashMap;
 use std::fs;
@@ -244,10 +247,14 @@ pub(crate) fn write_layout(root: &Path, layout: Layout) -> Result<bool, String> 
     result
 }
 
-/// What `init` may add to `.gitignore`, as `.gitignore` lines (anchored to the project).
+/// What `init` may ignore, anchored to the project root.
+///
+/// In the contained layout, ONLY the rebuildable `.wikifier/staging/` cache is excluded
+/// (via `.git/info/exclude`), leaving durable institutional memory (`.wikifier/journal/`,
+/// `file_health.json`, `map_paths.txt`, and `*.wiki.md`) Git-trackable.
 fn gitignore_candidates(root: &Path, dashboard: &str) -> Vec<String> {
     if contained(root) {
-        return vec!["/.wikifier/".to_string()];
+        return vec!["/.wikifier/staging/".to_string()];
     }
     let mut out = vec!["/.wikifier/".to_string(), "/.wikifier_staging/".to_string()];
     for name in RELOCATED {
@@ -277,6 +284,8 @@ const GITIGNORE_END: &str = "# <<< wikifier state";
 
 fn git_lines(root: &Path, args: &[&str]) -> Option<Vec<String>> {
     let out = std::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -297,10 +306,26 @@ fn git_lines(root: &Path, args: &[&str]) -> Option<Vec<String>> {
     )
 }
 
-/// Add a marked block to `root/.gitignore` for Wikifier's files that git neither tracks nor
-/// ignores. Nothing happens outside a git work tree, when the block is already there, or
-/// when every file is covered. Tracked files are left alone: ignoring them would only hide
-/// later additions. `dashboard` is the `index.html` init writes.
+fn git_info_exclude_path(root: &Path) -> Option<PathBuf> {
+    let common = git_lines(root, &["rev-parse", "--git-common-dir"])?
+        .into_iter()
+        .next()?;
+    let common_path = PathBuf::from(&common);
+    let git_dir = if common_path.is_absolute() {
+        common_path
+    } else {
+        root.join(common_path)
+    };
+    Some(git_dir.join("info").join("exclude"))
+}
+
+/// Register rebuildable Wikifier cache paths for a git work tree.
+///
+/// - In the `contained` layout, writes ONLY `/.wikifier/staging/` into `.git/info/exclude`
+///   without touching `.gitignore`, so durable institutional memory (`.wikifier/journal/`,
+///   `file_health.json`, `map_paths.txt`, `*.wiki.md`) stays Git-trackable.
+/// - In the legacy `root` layout, adds a marked block to `root/.gitignore` for untracked,
+///   unignored state files.
 pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
     let inside = git_lines(root, &["rev-parse", "--is-inside-work-tree"]);
     if inside
@@ -311,7 +336,15 @@ pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
     {
         return Json::String("not_a_git_repo".into());
     }
-    let path = root.join(".gitignore");
+    let is_contained = contained(root);
+    let (path, display_file) = if is_contained {
+        let Some(exclude) = git_info_exclude_path(root) else {
+            return Json::String("not_a_git_repo".into());
+        };
+        (exclude, ".git/info/exclude")
+    } else {
+        (root.join(".gitignore"), ".gitignore")
+    };
     let existing = fs::read_to_string(&path).unwrap_or_default();
     if existing.lines().any(|l| l.trim() == GITIGNORE_BEGIN) {
         return Json::String("block_present".into());
@@ -343,6 +376,11 @@ pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
     if wanted.is_empty() {
         return Json::String("already_ignored".into());
     }
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return Json::String("write_failed".into());
+        }
+    }
     let mut text = existing.clone();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -366,7 +404,7 @@ pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
             "added",
             Json::Array(wanted.into_iter().cloned().map(Json::String).collect()),
         ),
-        ("file", Json::String(".gitignore".into())),
+        ("file", Json::String(display_file.into())),
     ])
 }
 

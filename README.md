@@ -21,11 +21,11 @@ Download a binary from the [GitHub releases](https://github.com/IronAdamant/wiki
 Check `SHA256SUMS`, unpack, and put `wikifier` (`wikifier.exe` on Windows) on your `PATH`:
 
 ```bash
-# Linux x86_64, 5.9.0
-curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.9.0/SHA256SUMS
-curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.9.0/wikifier-5.9.0-x86_64-unknown-linux-gnu.tar.gz
+# Linux x86_64, 5.10.0
+curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.10.0/SHA256SUMS
+curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.10.0/wikifier-5.10.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf wikifier-5.9.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf wikifier-5.10.0-x86_64-unknown-linux-gnu.tar.gz
 ./wikifier --version
 ```
 
@@ -65,7 +65,7 @@ Or add it to a project's `.mcp.json`:
 }
 ```
 
-No tool requires `project_root`: without it the server uses its working directory (set `WIKIFIER_PROJECT_ROOT` to change that), and a blank or wrong root fails with a message naming what was used. Pass `project_root` (an absolute path) only for a tree other than the server's own. The first read call builds the map when there is none. In a project that has not opted in (no `library.md`, `file_health.*`, `map_paths.txt` or `.wikifier/` in its root) it writes only the cache in `.wikifier_staging/` and says so in `map_note`; `update_maps` writes the documents; a file the map does not cover answers "not in the map (scope: ...)" instead of an empty list, and `update_maps` names source folders that `map_paths.txt` leaves out (add them with `add_uncovered: true`). `wikifier ready --json` prints one line saying whether the map is ready; a map that is behind the last commit counts as ready, because every reading tool refreshes it before it answers (the reply says so in `map_refreshed`, with the time it took), and a commit that changed no file the map is made from does not count as behind. At a merge, `record_changes` with `since: "<base>..HEAD"` and `from_commits: true` records why every changed file changed, using the commit subjects. A call with a missing argument or an unknown file fails with a message that names the fix, and a failed call sets `isError`. To keep replies small, MCP `session_bootstrap` lists at most 100 files unless you pass `limit` (`files_total` gives the full count), the tools whose replies grow with the repository answer compactly, and every cap follows one rule: no `limit` is the tool's default, `limit: 0` is everything (the same as `full: true`), `limit: N` is at most N; and `update_maps` leaves out the edge list unless you pass `edges: true`. Then give the agent the short prompt in [`skills/run.md`](skills/run.md#paste-into-new-sessions). Any agent that can run shell commands can use the CLI instead: the daily tools have twins such as `wikifier session-bootstrap`, `prepare-edit`, and `record-change` that print the same JSON (the mapping is in `skills/run.md`).
+No tool requires `project_root`: without it the server uses its working directory (set `WIKIFIER_PROJECT_ROOT` to change that), and a blank or wrong root fails with a message naming what was used. Pass `project_root` (an absolute path) only for a tree other than the server's own. The first read call builds the map when there is none. In a project that has not opted in (no `library.md`, `file_health.*`, `map_paths.txt` or `.wikifier/` in its root) read lookups build an in-memory map without creating `.wikifier_staging/` or any other files on disk and say so in `map_note`; `update_maps` writes the documents; a file the map does not cover answers "not in the map (scope: ...)" instead of an empty list, and `update_maps` names source folders that `map_paths.txt` leaves out (add them with `add_uncovered: true`). `wikifier ready --json` prints one line saying whether the map is ready; a map that is behind the last commit counts as ready, because every reading tool refreshes it before it answers (the reply says so in `map_refreshed`, with the time it took), and a commit that changed no file the map is made from does not count as behind. At a merge, `record_changes` with `since: "<base>..HEAD"` and `from_commits: true` records why every changed file changed, using the commit subjects. A call with a missing argument or an unknown file fails with a message that names the fix, and a failed call sets `isError`. To keep replies small, MCP `session_bootstrap` lists at most 100 files unless you pass `limit` (`files_total` gives the full count), the tools whose replies grow with the repository answer compactly, and every cap follows one rule: no `limit` is the tool's default, `limit: 0` is everything (the same as `full: true`), `limit: N` is at most N; and `update_maps` leaves out the edge list unless you pass `edges: true`. Then give the agent the short prompt in [`skills/run.md`](skills/run.md#paste-into-new-sessions). Any agent that can run shell commands can use the CLI instead: the daily tools have twins such as `wikifier session-bootstrap`, `prepare-edit`, and `record-change` that print the same JSON (the mapping is in `skills/run.md`).
 
 ### Tool groups
 
@@ -145,7 +145,7 @@ wikifier record-change src/api.rs "retry on 429 (task-12)"   # the why goes to t
 wikifier mark-green src/api.rs   # refused while the wiki misses a public symbol
 ```
 
-`init` on a new project puts everything it writes under `.wikifier/` (the `contained` layout): the path lists, health, pending list, `library.md`, `journal/`, `Logged_issues/`, `index.html`, and the cache in `.wikifier/staging/`. Only the `*.wiki.md` notes sit beside the sources. A project that already has these files in its root (from an older `init`) keeps them there: the layout is the file `.wikifier/layout`, and a project without it uses the root. `init --layout root` gives a new project the root layout. In a git repository `init` also adds a marked `.gitignore` block for the files git neither tracks nor ignores (`--no-gitignore` skips it). Paths in this README use the root names; in a contained project they are under `.wikifier/`.
+`init` on a new project puts everything it writes under `.wikifier/` (the `contained` layout): the path lists, health, pending list, `library.md`, `journal/`, `Logged_issues/`, `index.html`, and the cache in `.wikifier/staging/`. Only the `*.wiki.md` notes sit beside the sources. A project that already has these files in its root (from an older `init`) keeps them there: the layout is the file `.wikifier/layout`, and a project without it uses the root. `init --layout root` gives a new project the root layout. In a git repository `init` (contained layout) registers only rebuildable `/.wikifier/staging/` in `.git/info/exclude` (`--no-gitignore` skips it), leaving durable `.wikifier/journal/`, `file_health.json`, `map_paths.txt`, and `*.wiki.md` Git-trackable without editing `.gitignore` (the legacy `--layout root` still appends a marked `.gitignore` block). Paths in this README use the root names; in a contained project they are under `.wikifier/`.
 
 `record-change` also parses the file into the map when it is a new or changed source in the map scope (one file, reply field `map`), so a hook that records each edit keeps the map current without `update-maps`. `--no-map` or `WIKIFIER_RECORD_MAP=0` turns that off. `record-changes` skips other tools' state directories (`.claude/`, `.swarmnotes/`, `.trammel/`, `.stele-context/`, `.coordinationhub/`, `.chisel/`, `.probatio/`) without asking for reasons. `health` and `check-changes` add a one-line `note` when there is nothing to report.
 
@@ -168,7 +168,7 @@ A second agent that starts cold runs `session-bootstrap`: files left Yellow come
 
 `monitor` repeats that cheap pass. The interval is `health_interval_s` (default 30, minimum 1 second) or `--interval`, and `WIKIFIER_POLL_INTERVAL` overrides the config. `daemon` uses the same interval for the pass and still runs `update-maps` on `maps_interval_s` (default 600; `WIKIFIER_DAEMON_MAPS_INTERVAL` overrides; `0` skips the repeat; `WIKIFIER_DAEMON_MAPS=0` skips the map). A short health interval does not run `update-maps` on every tick.
 
-`mark-green` checks that the wiki names the file's public Python, JS/TS, or Rust symbols. Other languages are mapped and recorded as `unchecked`. `map_paths.txt` lists the import-map roots; `monitored_paths.txt` adds extra files to watch, such as docs.
+`mark-green` and `heal-stubs` check that the wiki names the file's public Python, JS/TS, Rust, Go, C, C++, C#, or Java symbols using identifier-boundary matching. Other languages are mapped and recorded as `unchecked`. `map_paths.txt` lists the import-map roots; `monitored_paths.txt` adds extra files to watch, such as docs.
 
 | Language | Extensions | Import scan |
 |---|---|---|
@@ -249,6 +249,7 @@ Tests: `cargo test` (std-only Rust; accuracy fixtures, cache lookups, and the ag
 - [`AGENTS.md`](AGENTS.md): start here when working on this repository
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): adding a command or a language
 - [`docs/spec.md`](docs/spec.md): original requirements and core principles
+- [`GLOSSARY.md`](GLOSSARY.md): canonical status terms, health labels, and entropy vectors
 - [`CHANGELOG.md`](CHANGELOG.md) · [Releases](https://github.com/IronAdamant/wikifier/releases)
 
 Scope: an agent-maintained codebase wiki for token-efficient lookup. General human documentation and IDE plugins are out of scope.

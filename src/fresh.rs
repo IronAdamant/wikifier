@@ -72,6 +72,8 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 /// rename included. `None` when git cannot answer (not installed, commit gone).
 fn changed_paths(root: &Path, then: &str, now: &str) -> Option<Vec<String>> {
     let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(root)
         .args(["diff", "--name-only", "--no-renames", "-z", then, now, "--"])

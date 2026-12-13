@@ -104,7 +104,11 @@ pub fn configure() -> Result<(), String> {
                 a
             } else {
                 let g = root.join("GEMINI.md");
-                if g.is_file() { g } else { a }
+                if g.is_file() {
+                    g
+                } else {
+                    a
+                }
             }
         }),
         env(TOOLS_VAR),
@@ -219,10 +223,16 @@ fn extra_props(name: &str) -> Vec<(&'static str, Json)> {
             "limit",
             integer("Cap the files list. Default 100 over MCP; 0 lists every file. files_total gives the count. Orient with map_index and list_paths."),
         )),
-        "verify_wikis" => props.push((
-            "limit",
-            integer("Failures to list. Unset or 0 lists every failure."),
-        )),
+        "verify_wikis" => props.extend([
+            (
+                "limit",
+                integer("Failures to list. Unset or 0 lists every failure."),
+            ),
+            (
+                "entropy",
+                boolean("Include the 6-entropy-vector summary (rot, bleed, leak, sprawl, decay, scar_tissue)."),
+            ),
+        ]),
         "suggest_next_actions" => props.push((
             "limit",
             integer("Actions to list, highest priority first. Unset or 0 lists every action; actions_total gives the count when cut."),
@@ -794,6 +804,7 @@ fn call_tool(msg: &Json) -> Json {
         "summary",
         "add_uncovered",
         "from_commits",
+        "entropy",
     ] {
         if arg_on(args.as_ref(), key) {
             let stored = key.replace('_', "-");

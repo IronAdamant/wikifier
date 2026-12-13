@@ -441,7 +441,8 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// A refresh in a project that never used Wikifier writes only the cache, like the first build.
+/// Reads in a project that never opted in run purely in memory (`#153`), see newly
+/// committed files immediately, and create zero files or directories.
 #[test]
 fn a_refresh_in_a_project_that_never_opted_in_writes_only_the_cache() {
     for tool in [
@@ -456,20 +457,24 @@ fn a_refresh_in_a_project_that_never_opted_in_writes_only_the_cache() {
         write(&root, "src/main.rs", "mod model;\nfn main() {}\n");
         write(&root, "src/model.rs", "pub struct M;\n");
         commit(&root, "init");
-        // The first lookup builds the map (cache only), as in 5.7.1.
+        // The first lookup runs purely in memory without creating .wikifier_staging.
         let first = call("list_paths", &root, "src");
         assert!(ok(&first), "{first}");
         assert!(!root.join("library.md").exists());
+        assert!(!root.join(".wikifier_staging").exists());
         write(&root, "src/extra.rs", "use crate::model::M;\n");
         commit(&root, "add extra");
         let before = snapshot(&root);
         let reply = call(tool, &root, "src/model.rs");
         assert!(ok(&reply), "{tool}: {reply}");
-        assert!(reply.get("map_refreshed").is_some(), "{tool}: {reply}");
-        assert!(
-            wikifier::cache::all_paths(&root).contains(&"src/extra.rs".to_string()),
-            "{tool}"
-        );
+        if tool == "get_dependents" {
+            assert!(
+                strings(&reply, "dependents").contains(&"src/extra.rs".to_string()),
+                "{tool}: {reply}"
+            );
+        }
+        assert!(!root.join(".wikifier_staging").exists(), "{tool}");
+        assert!(!root.join(".wikifier").exists(), "{tool}");
         let after = snapshot(&root);
         assert_eq!(after, before, "{tool} changed the project");
     }

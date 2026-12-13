@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [5.10.0] - 2026-12-14
+
+### Changed
+
+- **Durability-split `contained` layout (`src/layout.rs`)**: `init` in `contained` layout no longer gitignores the entire `/.wikifier/` directory in `.gitignore`. Instead it registers only rebuildable `/.wikifier/staging/` in `.git/info/exclude`, leaving durable institutional memory (`.wikifier/journal/`, `file_health.json`, `map_paths.txt`, and `*.wiki.md`) Git-trackable.
+- **Zero-pollution un-opted-in reads (`src/ephemeral.rs`, `#153`)**: Read lookups on repositories that have not opted in to Wikifier now compute the dependency map purely in memory and create zero files or directories (not even `.wikifier_staging/`).
+- **Lock-free read-only git spawns**: All `git` subprocesses in `src/fresh.rs`, `src/layout.rs`, and `src/api.rs` pass `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` (`#144`).
+
+### Fixed
+
+- **Hardened `heal_stubs` (`src/api.rs`)**: `heal_stubs` and `list_healable_stubs` now route candidates through `public_symbols()` and `wiki_verdict()` instead of rubber-stamping `"verified"` on `len >= 350`. Verified stubs save `source_hash`, `public_symbols`, `wiki_hash`, `source_mtime_ns`, and `drift::save_baseline`, and clear `pending_updates.md`; files without a symbol extractor are labeled `"unchecked"`; stubs missing public symbols are rejected and stay `Initial stub`.
+- **Identifier-boundary `wiki_verdict` and polyglot extractors (`src/symbols_polyglot.rs`)**: Replaced bare substring `wiki.contains(sym)` with identifier-boundary token matching (so `id` does not match `hidden` and `foo` does not match `foobar`), and added public-symbol extractors for Go, C, C++, C#, and Java.
+
+### Added
+
+- **Wiki documentation hygiene lints and `#18` entropy summary (`src/wiki_hygiene.rs`)**: `verify_wikis` now detects unescaped Markdown table pipes (`#188`), reports cross-wiki word 5-gram Jaccard duplication (`duplicates`, `duplicate_count`), and supports an optional `--entropy` / `entropy: true` 6-entropy-vector summary (`rot`, `bleed`, `leak`, `sprawl`, `decay`, `scar_tissue`).
+- **Controlled Glossary (`GLOSSARY.md`)**: Canonical status terms, verification states, readiness tiers, layout modes, hygiene codes, entropy vectors, and retired synonyms (`IDEA-16`).
+
+---
 ## [5.9.0] - 2026-12-11
 
 ### Fixed

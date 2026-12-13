@@ -59,9 +59,11 @@ fn fresh_repo(name: &str) -> PathBuf {
     root
 }
 
-/// Every file in the project outside `.git` and `.wikifier_staging`, with its bytes.
-fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+/// Every file and directory in the project outside `.git` (and outside `.wikifier_staging`
+/// when `include_staging` is false — for un-opted-in `#153` checks we pass `true` so not
+/// even `.wikifier_staging` may be created).
+fn snapshot(root: &Path, include_staging: bool) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, include_staging: bool, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             let rel = path
@@ -69,18 +71,19 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel == ".git" || rel == ".wikifier_staging" {
+            if rel == ".git" || (!include_staging && rel == ".wikifier_staging") {
                 continue;
             }
             if path.is_dir() {
-                walk(root, &path, out);
+                out.insert(format!("{rel}/"), Vec::new());
+                walk(root, &path, include_staging, out);
             } else {
                 out.insert(rel, fs::read(&path).unwrap());
             }
         }
     }
     let mut out = BTreeMap::new();
-    walk(root, root, &mut out);
+    walk(root, root, include_staging, &mut out);
     out
 }
 
@@ -96,7 +99,6 @@ fn porcelain(root: &Path) -> Vec<String> {
     )
     .lines()
     .map(str::to_string)
-    .filter(|l| !l.contains(".wikifier_staging"))
     .collect()
 }
 
@@ -186,7 +188,7 @@ fn each_first_use_reader_leaves_the_project_root_alone() {
     ];
     for (name, call) in calls {
         let root = fresh_repo(&format!("first-{name}"));
-        let before = snapshot(&root);
+        let before = snapshot(&root, true);
         let reply = mcp(&root, &[], &[(name, call)]);
         let body = structured(&reply[0]);
         assert!(succeeded(&body), "{name}: {body}");
@@ -195,8 +197,15 @@ fn each_first_use_reader_leaves_the_project_root_alone() {
             "{name} should say the map was built for lookups only: {body}"
         );
         assert_eq!(porcelain(&root), Vec::<String>::new(), "{name}");
-        assert_eq!(snapshot(&root), before, "{name} changed the project");
-        assert!(root.join(".wikifier_staging").is_dir(), "{name}: no cache");
+        assert_eq!(snapshot(&root, true), before, "{name} changed the project");
+        assert!(
+            !root.join(".wikifier_staging").exists(),
+            "{name}: must not create .wikifier_staging on un-opted-in repo"
+        );
+        assert!(
+            !root.join(".wikifier").exists(),
+            "{name}: must not create .wikifier on un-opted-in repo"
+        );
     }
 }
 
@@ -311,7 +320,11 @@ fn ready_tells_lookup_only_from_documents_written() {
             .to_string()
     };
     let summary = run(&root);
-    assert!(summary.contains("lookups only"), "{summary}");
+    assert!(
+        !root.join(".wikifier_staging").exists(),
+        "list_paths on un-opted-in repo must not create .wikifier_staging"
+    );
+    assert!(summary.contains("lookups run in memory"), "{summary}");
     mcp(&root, &[], &[("update_maps", args(&[]))]);
     let summary = run(&root);
     assert!(summary.contains("documents written"), "{summary}");
@@ -329,12 +342,12 @@ fn every_read_only_tool_leaves_the_project_unchanged() {
                 git(&root, &["add", "-A"]);
                 git(&root, &["commit", "-q", "-m", "docs"]);
             }
-            let before = snapshot(&root);
+            let before = snapshot(&root, !opted_in);
             let call = args(&[("file", "src/util.rs"), ("query", "x")]);
             let reply = mcp(&root, &[], &[(name, call)]);
             assert_eq!(reply.len(), 1, "{name}");
             assert_eq!(
-                snapshot(&root),
+                snapshot(&root, !opted_in),
                 before,
                 "{name} (opted in: {opted_in}) changed the project"
             );
