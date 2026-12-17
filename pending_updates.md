@@ -10,7 +10,6 @@
 - tests/protocol_v07.rs: LLM/agent edit — Tests for those parity fixes.
 - tests/robustness.rs: LLM/agent edit — Tests for those parity fixes.
 - tests/skip_maps.rs: LLM/agent edit — Tests for those parity fixes.
-- scripts/benchmark_parity.sh: LLM/agent edit — Benchmark script and measured results.
 - scripts/benchmark_results.md: LLM/agent edit — Benchmark script and measured results.
 - src/cycle_report.rs: LLM/agent edit — Parity with the Python package: wiki lookup, symbols, daemon, init, flags, MCP, cycles, and low-confidence actions.
 - src/symbols.rs: LLM/agent edit — Parity with the Python package: wiki lookup, symbols, daemon, init, flags, MCP, cycles, and low-confidence actions.

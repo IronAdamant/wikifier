@@ -60,7 +60,8 @@ pub fn head_sha(root: &Path) -> Option<String> {
 }
 
 /// How many commits git HEAD is ahead of the commit the map was built at.
-/// `Some(0)` when equal, `None` when not in git or no recorded commit.
+/// `Some(0)` when equal, `None` when not in git, no recorded commit, or HEAD was rewound
+/// to an ancestor of the stored commit (diverged).
 pub fn behind_commits(root: &Path) -> Option<i64> {
     let then = crate::maps_out::read_status(root)
         .get("head")
@@ -75,7 +76,12 @@ pub fn behind_commits(root: &Path) -> Option<i64> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(root)
-        .args(["rev-list", "--count", &format!("{then}..{now}")])
+        .args([
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{then}...{now}"),
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -83,7 +89,17 @@ pub fn behind_commits(root: &Path) -> Option<i64> {
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let left: i64 = parts.next()?.parse().ok()?;
+    let right: i64 = parts.next()?.parse().ok()?;
+    if right > 0 {
+        Some(right)
+    } else if left > 0 {
+        None
+    } else {
+        Some(0)
+    }
 }
 
 /// ISO-8601 UTC timestamp of when the stored map was last analysed.
@@ -165,9 +181,9 @@ fn touches_map(scope: &Scope, rel: &str) -> bool {
 /// Where the map stands against git. Two small reads when HEAD has not moved. `scope` is
 /// the caller's, when it already has one; otherwise it is read only if a diff is needed.
 pub fn check(root: &Path, scope: Option<&Scope>) -> Verdict {
-    if !root.join(".git").is_dir() {
+    let Some(git_dir) = crate::git_index::git_dir(root) else {
         return Verdict::Current;
-    }
+    };
     let status = crate::worktree::staging(root).join("incremental_status.json");
     let Some(built) = mtime(&status) else {
         return Verdict::Current;
@@ -178,7 +194,7 @@ pub fn check(root: &Path, scope: Option<&Scope>) -> Verdict {
         .map(str::to_string);
     let (Some(then), Some(now)) = (stored, head_sha(root)) else {
         // No recorded commit (a map built by an older version) or no readable HEAD.
-        let log = mtime(&root.join(".git").join("logs").join("HEAD"));
+        let log = mtime(&git_dir.join("logs").join("HEAD"));
         return match log {
             Some(log) if log > built => Verdict::Behind,
             _ => Verdict::Current,

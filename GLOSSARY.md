@@ -1,6 +1,6 @@
 # Wikifier Controlled Glossary
 
-Canonical status terms, verification states, layout modes, hygiene issue codes, and entropy vectors across Wikifier CLI, MCP, and generated artifacts (`IDEA-16`). All code (`src/api.rs`, `src/layout.rs`, `src/ready.rs`, `src/wiki_hygiene.rs`) is the source of truth for these exact strings.
+Canonical status terms, verification states, layout modes, hygiene issue codes, and entropy vectors across Wikifier CLI, MCP, and generated artifacts. All code (`src/api.rs`, `src/layout.rs`, `src/ready.rs`, `src/wiki_hygiene.rs`) is the source of truth for these exact strings.
 
 ## Health Statuses (`file_health.json` / `file_health.md`)
 
@@ -36,17 +36,17 @@ Canonical status terms, verification states, layout modes, hygiene issue codes, 
 
 | Canonical Term | Meaning |
 | :--- | :--- |
-| `ready` | Disk cache exists and answers immediately (auto-refreshing if behind git HEAD or disk edits). |
-| `empty` | No disk cache yet; read lookups run in memory without writing files (`#153`). |
-| `damaged` | Container root or `map_paths.txt` names a non-existent folder. |
+| `ready` | Disk cache exists and answers immediately (auto-refreshing if behind git HEAD or disk edits), or a container root where lookups target the child project named by the file path or `project_root`. |
+| `empty` | No disk cache yet; read lookups run in memory without writing files. |
+| `damaged` | `map_paths.txt` names a non-existent folder. |
 
-## Storage Layouts and Durability Split (`src/layout.rs`)
+## Storage Layouts (`src/layout.rs`)
 
 | Canonical Term | Meaning |
 | :--- | :--- |
-| `contained` | Default layout for new `init`. Durable institutional memory under `.wikifier/` (`journal/`, `file_health.json`, `map_paths.txt`, plus sibling `*.wiki.md`) stays Git-trackable; only rebuildable `.wikifier/staging/` is registered in `.git/info/exclude`. |
-| `root` | Legacy layout for repositories that already keep `file_health.*`, `library.md`, `map_paths.txt`, and `journal/` in the project root, with cache in `.wikifier_staging/`. |
-| un-opted-in read | Read lookup on a repository without `.wikifier/` or root state; executes purely in memory (`src/ephemeral.rs`) and creates zero files or directories (`#153`). |
+| `contained` | Default layout for new `init`. State lives under `.wikifier/` and `/.wikifier/` is registered in `.git/info/exclude` (never modifying `.gitignore`) so `git status` stays clean; per-file `*.wiki.md` beside sources stay Git-trackable and any `.wikifier/` file can be explicitly tracked with `git add -f`. |
+| `root` | Legacy layout for repositories that already keep `file_health.*`, `library.md`, `map_paths.txt`, and `journal/` in the project root, with cache in `.wikifier_staging/` and untracked state excluded in `.git/info/exclude`. |
+| un-opted-in read | Read lookup on a repository without `.wikifier/` or root state; executes purely in memory (`src/ephemeral.rs`) and creates zero files or directories. |
 
 ## Verification Issue Codes (`wiki_verdict`, `verify_wikis`)
 

@@ -60,7 +60,17 @@ fn resolve_base(root: &Path, given: Option<&str>, branches: &[String]) -> String
 
 fn branch_changed_files(root: &Path, base: &str, branch: &str) -> Vec<String> {
     let range = format!("{base}...{branch}");
-    let Some(bytes) = git_stdout(root, &["diff", "--name-only", "-z", &range, "--"]) else {
+    let Some(bytes) = git_stdout(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--end-of-options",
+            &range,
+            "--",
+        ],
+    ) else {
         return Vec::new();
     };
     String::from_utf8_lossy(&bytes)
@@ -72,7 +82,31 @@ fn branch_changed_files(root: &Path, base: &str, branch: &str) -> Vec<String> {
 
 /// Files touched across live local git branches since their merge-base with `base`,
 /// enriched with counts and latest rationale from Wikifier's change journal.
-pub fn report(root: &Path, base: Option<&str>, min_branches: usize, limit: usize) -> Json {
+pub fn report(
+    root: &Path,
+    base: Option<&str>,
+    min_branches: usize,
+    limit: usize,
+    directory: Option<&str>,
+) -> Json {
+    if let Some(raw) = base.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.starts_with('-') {
+            return Json::obj(vec![
+                ("success", Json::Bool(false)),
+                (
+                    "error",
+                    Json::String(format!(
+                        "invalid base ref '{raw}': ref cannot start with '-'"
+                    )),
+                ),
+                ("error_type", Json::String("InvalidArguments".into())),
+            ]);
+        }
+    }
+    let dir_prefix = directory
+        .map(|d| d.replace('\\', "/"))
+        .map(|d| d.trim().trim_matches('/').to_string())
+        .filter(|d| !d.is_empty());
     let min_branches = min_branches.max(1);
     let journal = crate::api::read_journal(root, None);
     let journal_entries_read = journal.len();
@@ -108,7 +142,23 @@ pub fn report(root: &Path, base: Option<&str>, min_branches: usize, limit: usize
     };
 
     let base_name = resolve_base(root, base, &all_branches);
-    let base_sha = git_text(root, &["rev-parse", "--verify", &base_name]);
+    let base_rev = format!("{base_name}^{{commit}}");
+    let base_sha = git_text(
+        root,
+        &["rev-parse", "--verify", "--end-of-options", &base_rev],
+    );
+    if base_sha.is_none() {
+        return Json::obj(vec![
+            ("success", Json::Bool(false)),
+            (
+                "error",
+                Json::String(format!(
+                    "unknown base ref '{base_name}': pass an existing branch or commit"
+                )),
+            ),
+            ("error_type", Json::String("InvalidRef".into())),
+        ]);
+    }
     let mut checked: Vec<String> = Vec::new();
     let mut by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -116,9 +166,13 @@ pub fn report(root: &Path, base: Option<&str>, min_branches: usize, limit: usize
         if branch == &base_name {
             continue;
         }
+        let branch_rev = format!("{branch}^{{commit}}");
         if let (Some(ref bsha), Some(ref tsha)) = (
             &base_sha,
-            git_text(root, &["rev-parse", "--verify", branch]),
+            git_text(
+                root,
+                &["rev-parse", "--verify", "--end-of-options", &branch_rev],
+            ),
         ) {
             if bsha == tsha {
                 checked.push(branch.clone());
@@ -127,6 +181,11 @@ pub fn report(root: &Path, base: Option<&str>, min_branches: usize, limit: usize
         }
         checked.push(branch.clone());
         for file in branch_changed_files(root, &base_name, branch) {
+            if let Some(ref pref) = dir_prefix {
+                if file != *pref && !file.starts_with(&format!("{pref}/")) {
+                    continue;
+                }
+            }
             by_file.entry(file).or_default().insert(branch.clone());
         }
     }
@@ -191,13 +250,17 @@ pub fn report(root: &Path, base: Option<&str>, min_branches: usize, limit: usize
     ]);
 
     if total == 0 {
+        let dir_note = dir_prefix
+            .as_deref()
+            .map(|d| format!(" under {d}/"))
+            .unwrap_or_default();
         let why = if checked.is_empty() {
             format!(
-                "read 0 live branches other than {base_name} and {journal_entries_read} journal entries; create or fetch feature branches to see cross-branch contention"
+                "read 0 live branches other than {base_name} and {journal_entries_read} journal entries{dir_note}; create or fetch feature branches to see cross-branch contention"
             )
         } else {
             format!(
-                "read {} live branches against {base_name} and {journal_entries_read} journal entries; no file was changed by at least {min_branches} branches (pass min_branches: 1 to list single-branch edits)",
+                "read {} live branches against {base_name} and {journal_entries_read} journal entries{dir_note}; no file was changed by at least {min_branches} branches (pass min_branches: 1 to list single-branch edits)",
                 checked.len()
             )
         };

@@ -156,21 +156,22 @@ wikifier: tools core
 ```
 ````
 
-### What's new in v5.10.0 (Section 2 Evolution)
+### Recent highlights (v5.10.0 and unreleased)
 
-- **Durability-split `contained` layout (`src/layout.rs`):** `wikifier init` (default `contained` layout) no longer gitignores all of `/.wikifier/` in `.gitignore`. Instead it registers only rebuildable `/.wikifier/staging/` in `.git/info/exclude`, keeping durable institutional memory (`.wikifier/journal/`, `file_health.json`, `map_paths.txt`, and `*.wiki.md`) Git-trackable (`--no-gitignore` skips exclude registration; legacy `--layout root` preserves root `.gitignore` behavior).
-- **Zero-pollution un-opted-in reads (`src/ephemeral.rs`, `#153`):** Read lookups on repositories that have not opted in compute the map purely in memory and create zero files or directories (not even `.wikifier_staging/`).
-- **Lock-free read-only `git` spawns (`#144`):** Every read-only `git` subprocess across `src/fresh.rs`, `src/layout.rs`, and `src/api.rs` passes `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`.
+- **Clean git tree (`src/layout.rs`):** Both `contained` (`.wikifier/`) and `root` layouts register untracked Wikifier state in `.git/info/exclude` without modifying `.gitignore`, so `init`, `update-maps`, and read refreshes leave `git status` clean (files explicitly tracked with `git add -f` remain tracked; `--no-gitignore` skips exclude registration). Read-only lookups never overwrite git-tracked documents.
+- **Automatic git-tracked scope & cross-branch `hot_files` (`src/scope.rs`, `src/scope_git.rs`, `src/hot_files.rs`):** Every top-level folder containing a git-tracked source file (plus tracked root source files) is included in the map automatically unless listed in `exclude_patterns.txt`. `wikifier hot-files` / `hot_files` surfaces files modified across multiple live git branches combined with change-journal hits.
+- **Zero-pollution un-opted-in reads (`src/ephemeral.rs`):** Read lookups on repositories that have not opted in compute the map purely in memory and create zero files or directories (not even `.wikifier_staging/`).
+- **Lock-free read-only `git` spawns:** Every read-only `git` subprocess passes `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`.
 - **Hardened `heal_stubs` & `list_healable_stubs` (`src/api.rs`):** Candidates are verified through `public_symbols()` and `wiki_verdict()` rather than length alone; verified stubs persist `source_hash`, `public_symbols`, `wiki_hash`, `source_mtime_ns`, and `drift::save_baseline` and clear `pending_updates.md`, while incomplete stubs remain `Initial stub` and unsupported languages record `unchecked`.
 - **Identifier-boundary `wiki_verdict` & polyglot symbol extractors (`src/symbols_polyglot.rs`):** Replaces substring matching with identifier-boundary token matching (preventing false positives like `id` matching `hidden`) and adds public-symbol extractors for **Go, C, C++, C#, and Java** alongside Python, JS/TS, and Rust.
-- **Wiki hygiene lints & `#18` entropy summary (`src/wiki_hygiene.rs`):** `verify_wikis` detects unescaped Markdown table pipes (`#188`, `unescaped_table_pipe`), reports cross-wiki word 5-gram Jaccard duplication (`cross_wiki_duplication`, `duplicates`, `duplicate_count`), and supports `--entropy` / `entropy: true` emitting all 6 entropy vectors (`rot`, `bleed`, `leak`, `sprawl`, `decay`, `scar_tissue`).
-- **Controlled Glossary (`GLOSSARY.md`) & AGY compatibility:** Canonical status terms (`IDEA-16`), `GEMINI.md` fallback for `agent-tools` group config, and `.agents/`/`.gemini/` exclusions in `record-changes`.
+- **Wiki hygiene lints & entropy summary (`src/wiki_hygiene.rs`):** `verify_wikis` detects unescaped Markdown table pipes (`unescaped_table_pipe`), reports cross-wiki word 5-gram Jaccard duplication (`cross_wiki_duplication`, `duplicates`, `duplicate_count`), and supports `--entropy` / `entropy: true` emitting all 6 entropy vectors (`rot`, `bleed`, `leak`, `sprawl`, `decay`, `scar_tissue`).
+- **Controlled Glossary (`GLOSSARY.md`) & editor compatibility:** Canonical status terms, `GEMINI.md` fallback for `agent-tools` group config, and `.agents/`/`.gemini/` exclusions in `record-changes`.
 
 ### Quick start (CLI)
 
 ```bash
 cd /path/to/project
-wikifier init                    # .wikifier/: path lists, empty health & journal; excludes .wikifier/staging/ in .git/info/exclude
+wikifier init                    # .wikifier/: path lists, empty health & journal; excludes /.wikifier/ in .git/info/exclude
 wikifier update-maps             # parse imports, write map cache and library.md
 wikifier session-bootstrap       # readiness, health counts, next actions[]
 

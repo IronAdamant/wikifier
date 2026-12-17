@@ -28,7 +28,7 @@ Pipeline: **scan → parse → resolve → cache → health → artifacts**. `sr
 | `src/cache.rs`, `src/cache_commit.rs` | Derived text cache `.wikifier_staging/wk_cache` (`sizes.tsv`, atomic rename, size/mtime skip) |
 | `src/artifacts.rs`, `src/maps_out.rs`, `src/drift.rs`, `src/project_config.rs` | `file_health.json` (v2) / `file_health.md`, `pending_updates.md`, `journal/`, `library.md` + folder cards, changed-line diffs & modularity alerts, `.wikifier/config` |
 | `src/worktree.rs`, `src/project_lock.rs` | Git worktree read overlay (`.wikifier_staging/overlays/<hash>/`, writers fail with `WorktreeReadOnly`), re-entrant advisory lock `.wikifier_staging/.lock` |
-| `tests/section2_evolution.rs`, `tests/lookup_writes_nothing.rs`, `tests/cli_surface.rs`, `tests/tool_groups.rs`, `tests/no_legacy.rs`, `tests/dogfood.rs` | Regression suites for Section 2 features, `#153` read-side non-creation, doc version parity, `agent-tools` parsing, legacy Python prohibition, speed floor, and self-dogfooding |
+| `tests/section2_evolution.rs`, `tests/lookup_writes_nothing.rs`, `tests/cli_surface.rs`, `tests/tool_groups.rs`, `tests/no_legacy.rs`, `tests/dogfood.rs`, `tests/round6.rs` | Regression suites for hygiene/entropy/layout features, read-side non-creation, doc version parity, `agent-tools` parsing, legacy prohibition, speed floor, self-dogfooding, and Round 6 features |
 
 ## Hard invariants (never violate)
 
@@ -48,7 +48,7 @@ Pipeline: **scan → parse → resolve → cache → health → artifacts**. `sr
    - `wikifier serve` binds `127.0.0.1:8787` (never port 8080). Never point project root at a container holding multiple repos.
    - Leave the existing README badges intact; honor Git hooks (never `--no-verify`).
 
-## Section 2 (`v5.10.0`) features & schemas
+## Core verification, hygiene & layout features (`v5.10.0`+)
 
 - **Hardened `heal_stubs` / `list_healable_stubs`:** Evaluates stubs through `public_symbols()` and `wiki_verdict()` (identifier-boundary token matching, never substring `wiki.contains(sym)`). Verified stubs persist `source_hash`, `public_symbols`, `wiki_hash`, `source_mtime_ns`, and `drift::save_baseline`, and clear `pending_updates.md`. Missing symbols leave the file `Initial stub`; languages without an extractor record `unchecked`.
 - **Polyglot public symbol extractors (`src/symbols_polyglot.rs`):** Python (tokenizer: `__all__`, top-level `def`/`class`, `.pyi`), JS/TS (exports after masking), Rust (unrestricted `pub` items/methods/trait-impls; excludes `pub(crate)`/`pub(super)`/`pub(self)`/`pub(in ...)`), Go (exported uppercase `func`/method/`type`/`const`/`var`), C/C++ (non-`static` functions/types/typedefs/`public:` members), C# and Java (`public` types/members + interface members). Wiki lookup order: sibling `.wiki.md`, `.md`, `docs/wiki`, `docs`, `wiki`, `documentation`, `.wiki`.
@@ -80,7 +80,7 @@ Agents choose a target project's MCP groups by adding a `wikifier:` line to the 
 | `cycles` | the import-cycle report | you are not untangling dependencies |
 | `status` | repeats of bootstrap: project status, issues, tool catalogue | almost always |
 
-This repository has no `agent-tools` block so it keeps all 31 tools for dogfooding. Put these lines inside a ```` ```agent-tools ```` block in a target project:
+This repository has no `agent-tools` block so it keeps all 32 tools for dogfooding. Put these lines inside a ```` ```agent-tools ```` block in a target project:
 
 One agent maintaining wikis (usual case):
 

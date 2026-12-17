@@ -28,6 +28,7 @@ mod project_config;
 mod project_lock;
 pub mod ready;
 pub mod scope;
+mod scope_git;
 pub mod sha256;
 pub mod symbols;
 mod symbols_polyglot;

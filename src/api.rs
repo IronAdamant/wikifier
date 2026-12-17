@@ -100,6 +100,9 @@ thread_local! {
     static LOOKUP_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[allow(clippy::missing_const_for_thread_local)]
     static REFRESHED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    #[allow(clippy::missing_const_for_thread_local)]
+    static STALE_INFO: std::cell::RefCell<Option<(Option<i64>, Option<String>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A reader that answers from the map brings it up to date first when the map is older than
@@ -164,6 +167,12 @@ fn refresh_if_behind(root: &Path, name: &str) {
         } else {
             "The map is behind the last commit".to_string()
         };
+        STALE_INFO.with(|c| {
+            *c.borrow_mut() = Some((
+                crate::fresh::behind_commits(root),
+                crate::fresh::analysed_at(root),
+            ));
+        });
         format!(
             "{cause} and refreshing it failed: {why}. This answer may be out of date; to retry call {}.",
             crate::hints::call("update_maps", "", "wikifier update-maps")
@@ -839,9 +848,9 @@ fn update_maps_inner(
             warnings.push(format!("map artifacts: {err}"));
         }
     }
-    // Keep untracked generated files excluded in `.git/info/exclude` so `update-maps` and
-    // refreshes leave `git status` clean without modifying `.gitignore`.
-    if documents && !crate::worktree::is_overlay(root) {
+    // Keep untracked generated files and `.wikifier_staging/` excluded in `.git/info/exclude`
+    // so `update-maps` and read refreshes leave `git status` clean without modifying `.gitignore`.
+    if !crate::worktree::is_overlay(root) {
         let _ = crate::layout::ensure_gitignore(root, INDEX_HTML);
     }
     let map_complete = files_remaining_dirty == 0;
@@ -4781,10 +4790,27 @@ pub fn dispatch(
 ) -> Json {
     LOOKUP_ONLY.with(|c| c.set(false));
     REFRESHED.with(|c| *c.borrow_mut() = None);
-    let mut reply = match crate::worktree::target(root, name, flags) {
-        crate::worktree::Target::Main => dispatch_main(name, root, positional, flags),
+    STALE_INFO.with(|c| *c.borrow_mut() = None);
+    // CLI container parity: when run from a container folder with a file argument prefixed by
+    // a child project folder (`proj_a/src/core.rs`), route to that child project just like MCP.
+    let routed_root;
+    let mut routed_pos;
+    let (eff_root, eff_pos): (&Path, &[String]) = if let Some(first) = positional.first() {
+        if let Some((child, rel)) = scope::child_project_for(root, first) {
+            routed_root = child;
+            routed_pos = positional.to_vec();
+            routed_pos[0] = rel;
+            (&routed_root, &routed_pos)
+        } else {
+            (root, positional)
+        }
+    } else {
+        (root, positional)
+    };
+    let mut reply = match crate::worktree::target(eff_root, name, flags) {
+        crate::worktree::Target::Main => dispatch_main(name, eff_root, eff_pos, flags),
         crate::worktree::Target::Tree { main, tree } => {
-            crate::worktree::run(name, &main, &tree, positional, flags)
+            crate::worktree::run(name, &main, &tree, eff_pos, flags)
         }
         crate::worktree::Target::Fail(err) => err,
     };
@@ -4797,6 +4823,16 @@ pub fn dispatch(
     // (a file the older commit did not have), and the reader still needs to know.
     if let Some(note) = REFRESHED.with(|c| c.borrow_mut().take()) {
         reply.insert("map_refreshed", Json::String(note));
+    }
+    if let Some((behind, analysed)) = STALE_INFO.with(|c| c.borrow_mut().take()) {
+        reply.insert(
+            "behind_commits",
+            behind.map(Json::Int).unwrap_or(Json::Null),
+        );
+        reply.insert(
+            "analysed_at",
+            analysed.map(Json::String).unwrap_or(Json::Null),
+        );
     }
     reply
 }
@@ -5084,6 +5120,7 @@ pub(crate) fn dispatch_main(
         }
         "hot-files" | "hot_files" => {
             let base = flag_text(flags, "base");
+            let directory = flag_text(flags, "directory");
             let min_branches = flag_text(flags, "min-branches")
                 .or_else(|| flag_text(flags, "min_branches"))
                 .and_then(|s| s.parse::<usize>().ok())
@@ -5091,7 +5128,7 @@ pub(crate) fn dispatch_main(
             let limit = flag_text(flags, "limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(crate::hot_files::DEFAULT_LIMIT);
-            crate::hot_files::report(root, base, min_branches, limit)
+            crate::hot_files::report(root, base, min_branches, limit, directory)
         }
         "verify-wikis" | "verify_wikis" => {
             let prefix = flag_text(flags, "directory")
