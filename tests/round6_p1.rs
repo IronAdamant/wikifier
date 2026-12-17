@@ -479,3 +479,32 @@ fn cli_hot_files_flag_eq_and_dash_base_and_dot_slash_directory() {
     assert_eq!(body_all.get("hot_files_total"), Some(&Json::Int(2)));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rust_path_attr_resolves_inline_and_multiline_mod_edges() {
+    let root = scratch("rust-path-attr");
+    write(
+        &root,
+        "src/lib.rs",
+        "#[path = \"../tools/helper.rs\"] pub mod helper;\n\
+         #[path = \"../tools/other.rs\"]\n\
+         #[allow(dead_code)]\n\
+         mod other;\n\
+         #[path = \"../../../outside.rs\"]\n\
+         mod escaped;\n",
+    );
+    write(&root, "tools/helper.rs", "pub fn help() {}\n");
+    write(&root, "tools/other.rs", "pub fn other() {}\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "start"]);
+
+    let deps1 = api::load_dependents(&root, "tools/helper.rs");
+    assert!(ok(&deps1), "{deps1}");
+    assert_eq!(strings(deps1.get("dependents")), ["src/lib.rs"], "{deps1}");
+
+    let deps2 = api::load_dependents(&root, "tools/other.rs");
+    assert!(ok(&deps2), "{deps2}");
+    assert_eq!(strings(deps2.get("dependents")), ["src/lib.rs"], "{deps2}");
+    let _ = fs::remove_dir_all(&root);
+}

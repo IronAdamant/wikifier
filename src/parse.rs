@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::jsonutil::{self, Json};
 use crate::scope::rel_of;
 
+mod rust_path;
 mod rust_reexport;
 pub use rust_reexport::export_entries;
 
@@ -416,6 +417,15 @@ impl Resolver {
     }
 
     fn rust_target(&self, from_rel: &str, spec: &str, inline_depth: usize) -> Option<RustTarget> {
+        if let Some(attr) = spec.strip_prefix("modpath:") {
+            return rust_path::resolve_path_attr(&self.files, from_rel, attr).map(|file| {
+                RustTarget {
+                    file,
+                    name: None,
+                    past_type: false,
+                }
+            });
+        }
         if let Some(rest) = spec.strip_prefix("mod:") {
             return self
                 .resolve_rust_mod(from_rel, rest)
@@ -1544,6 +1554,8 @@ fn scan_rust(src: &str) -> Scan {
     let mut item_until = 0usize;
     // Where the `use` of a top-level `pub use` / `pub(crate) use` starts.
     let mut pub_use_at: Option<usize> = None;
+    // Pending `#[path = "..."]` attribute attached to the next `mod name;` declaration.
+    let mut pending_path: Option<String> = None;
     while i < b.len() {
         if b[i].is_ascii_whitespace() {
             i += 1;
@@ -1561,18 +1573,30 @@ fn scan_rust(src: &str) -> Scan {
             i = skip_rust_char_or_lifetime(b, i);
             continue;
         }
+        if b[i] == b'#' {
+            if let Some((attr_path, end)) = rust_path::parse_path_attr(b, i) {
+                pending_path = Some(attr_path);
+                i = end;
+                continue;
+            }
+        }
         if b[i] == b'{' {
+            pending_path = None;
             brace += 1;
             i += 1;
             continue;
         }
         if b[i] == b'}' {
+            pending_path = None;
             brace -= 1;
             while inline.last().is_some_and(|(_, depth)| *depth > brace) {
                 inline.pop();
             }
             i += 1;
             continue;
+        }
+        if b[i] == b';' {
+            pending_path = None;
         }
         if brace == 0 && i >= item_until && b[i].is_ascii_alphabetic() {
             if let Some((name, public, end)) = rust_reexport::item_def(b, i) {
@@ -1586,9 +1610,16 @@ fn scan_rust(src: &str) -> Scan {
             }
         }
         if starts_word(b, i, "mod") {
+            let path_attr = pending_path.take();
             if let Some((name, end, body)) = read_rust_mod(b, i + 3) {
                 if body {
                     inline.push((name, brace + 1));
+                } else if let Some(attr) = path_attr {
+                    imports.push(rust_import(
+                        format!("modpath:{attr}"),
+                        Kind::Import,
+                        inline.len(),
+                    ));
                 } else {
                     let mut spec = String::from("mod:");
                     for (frame, _) in &inline {
