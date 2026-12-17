@@ -34,6 +34,7 @@ pub mod symbols;
 mod symbols_polyglot;
 pub mod text_out;
 pub mod timeutil;
+pub mod velum;
 mod wiki_files;
 mod wiki_hygiene;
 mod worktree;

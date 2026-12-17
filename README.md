@@ -158,6 +158,7 @@ wikifier: tools core
 
 ### Recent highlights (v5.10.0 and unreleased)
 
+- **Embedded Velum core subset (`src/velum/crypto.rs`):** SHA-256 hashing in `src/sha256.rs` delegates to a verbatim embedded copy of Velum's `crypto.rs` (pinned by `tests/velum_copy.rs`, zero external crates).
 - **Clean git tree (`src/layout.rs`):** Both `contained` (`.wikifier/`) and `root` layouts register untracked Wikifier state in `.git/info/exclude` without modifying `.gitignore`, so `init`, `update-maps`, and read refreshes leave `git status` clean (files explicitly tracked with `git add -f` remain tracked; `--no-gitignore` skips exclude registration). Read-only lookups never overwrite git-tracked documents.
 - **Automatic git-tracked scope & cross-branch `hot_files` (`src/scope.rs`, `src/scope_git.rs`, `src/hot_files.rs`):** Every top-level folder containing a git-tracked source file (plus tracked root source files) is included in the map automatically unless listed in `exclude_patterns.txt`. `wikifier hot-files` / `hot_files` surfaces files modified across multiple live git branches combined with change-journal hits.
 - **Zero-pollution un-opted-in reads (`src/ephemeral.rs`):** Read lookups on repositories that have not opted in compute the map purely in memory and create zero files or directories (not even `.wikifier_staging/`).
