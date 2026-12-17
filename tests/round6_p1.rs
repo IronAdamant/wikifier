@@ -349,10 +349,133 @@ fn cli_container_routing_and_two_repo_parent_absolute_path() {
     let reply = mcp_call(
         &parent,
         "get_dependents",
-        Json::obj(vec![("file", Json::String(abs))]),
+        Json::obj(vec![("file", Json::String(abs.clone()))]),
     );
     assert!(ok(&reply), "{reply}");
     assert_eq!(strings(reply.get("dependents")), ["src/main.rs"], "{reply}");
+    // CLI parity for 2-repo parent absolute path.
+    let cli_rep = dispatch("dependents", &parent, &[abs], &flags(&[]));
+    assert!(ok(&cli_rep), "{cli_rep}");
+    assert_eq!(
+        strings(cli_rep.get("dependents")),
+        ["src/main.rs"],
+        "{cli_rep}"
+    );
     let _ = fs::remove_dir_all(&container);
     let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn git_ignored_set_handles_thousands_of_paths_without_pipe_deadlock() {
+    let root = scratch("pipe-deadlock");
+    write(&root, "src/lib.rs", "pub fn ok() {}\n");
+    write(&root, ".gitignore", "src/gen_ignored/\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "start"]);
+
+    // Create 3,000 ignored files with ~100-byte paths (>300 KB stdin & stdout) to exceed OS pipe buffers.
+    let gen_dir = root.join("src/gen_ignored/deep_nested_segment_for_pipe_buffer_pressure");
+    fs::create_dir_all(&gen_dir).unwrap();
+    for i in 0..3000 {
+        let name = format!("generated_module_file_number_{i:05}_padding_bytes.rs");
+        fs::write(gen_dir.join(name), "pub fn g() {}\n").unwrap();
+    }
+
+    let built = api::update_maps(&root);
+    assert!(ok(&built), "{built}");
+    let all = wikifier::cache::all_paths(&root);
+    assert_eq!(all, ["src/lib.rs"], "ignored files leaked or hung");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exclude_patterns_same_size_same_tick_edit_invalidates_cache() {
+    let root = scratch("same-tick-ex");
+    write(&root, "crates/a.rs", "pub fn a() {}\n");
+    write(&root, "alpha/x.rs", "pub fn x() {}\n");
+    write(&root, "bravo/y.rs", "pub fn y() {}\n");
+    write(&root, "map_paths.txt", "crates/\n");
+    write(&root, "exclude_patterns.txt", "alpha\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "start"]);
+
+    let first = api::update_maps(&root);
+    assert!(ok(&first), "{first}");
+    assert_eq!(
+        strings(first.get("scope").unwrap().get("prefixes")),
+        ["crates", "bravo"]
+    );
+
+    // Same byte length (`bravo\n` == `alpha\n`), potentially same filesystem mtime tick.
+    write(&root, "exclude_patterns.txt", "bravo\n");
+    let second = api::update_maps(&root);
+    assert!(ok(&second), "{second}");
+    assert_eq!(
+        strings(second.get("scope").unwrap().get("prefixes")),
+        ["crates", "alpha"]
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_hot_files_flag_eq_and_dash_base_and_dot_slash_directory() {
+    let root = scratch("cli-hot-flags");
+    write(&root, "src/shared.rs", "// base\n");
+    write(&root, "other/shared.rs", "// base\n");
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    for b in ["lane-1", "lane-2"] {
+        git(&root, &["checkout", "-q", "-b", b, "main"]);
+        write(&root, "src/shared.rs", &format!("// {b}\n"));
+        write(&root, "other/shared.rs", &format!("// {b}\n"));
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", b]);
+    }
+    git(&root, &["checkout", "-q", "main"]);
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wikifier"))
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let pwn = root.join("cli_pwn");
+    let inj = format!("--output={}", pwn.display());
+    for bad_args in [
+        vec!["hot-files", "--base", &inj, "--json"],
+        vec!["hot-files", "--base", "-o", "--json"],
+        vec!["hot-files", "--base=nonexistent", "--json"],
+        vec!["hot-files", "--base"],
+    ] {
+        let out = run(&bad_args);
+        assert!(
+            !out.status.success(),
+            "{bad_args:?} must fail: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    assert!(!pwn.exists(), "CLI --base flag injection created a file");
+
+    let dot_src = run(&["hot-files", "--directory=./src", "--json"]);
+    assert!(dot_src.status.success());
+    let body = jsonutil::parse(&String::from_utf8_lossy(&dot_src.stdout)).unwrap();
+    let files: Vec<String> = body
+        .get("hot_files")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .map(|h| text(h, "file"))
+        .collect();
+    assert_eq!(files, ["src/shared.rs"], "{body}");
+
+    let dot_all = run(&["hot-files", "--directory=.", "--json"]);
+    assert!(dot_all.status.success());
+    let body_all = jsonutil::parse(&String::from_utf8_lossy(&dot_all.stdout)).unwrap();
+    assert_eq!(body_all.get("hot_files_total"), Some(&Json::Int(2)));
+    let _ = fs::remove_dir_all(&root);
 }

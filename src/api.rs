@@ -4791,8 +4791,8 @@ pub fn dispatch(
     LOOKUP_ONLY.with(|c| c.set(false));
     REFRESHED.with(|c| *c.borrow_mut() = None);
     STALE_INFO.with(|c| *c.borrow_mut() = None);
-    // CLI container parity: when run from a container folder with a file argument prefixed by
-    // a child project folder (`proj_a/src/core.rs`), route to that child project just like MCP.
+    // CLI container & 2-repo parent parity: route `proj_a/src/core.rs` in a container folder
+    // or an absolute file path inside a child/other git repo just like MCP.
     let routed_root;
     let mut routed_pos;
     let (eff_root, eff_pos): (&Path, &[String]) = if let Some(first) = positional.first() {
@@ -4801,6 +4801,15 @@ pub fn dispatch(
             routed_pos = positional.to_vec();
             routed_pos[0] = rel;
             (&routed_root, &routed_pos)
+        } else if name != "init" {
+            if let Some((proj, rel)) = scope::project_for_absolute(root, first) {
+                routed_root = proj;
+                routed_pos = positional.to_vec();
+                routed_pos[0] = rel;
+                (&routed_root, &routed_pos)
+            } else {
+                (root, positional)
+            }
         } else {
             (root, positional)
         }
@@ -5119,7 +5128,12 @@ pub(crate) fn dispatch_main(
             cycles_view(root, !flag_on(flags, "no-analysis"), max_items)
         }
         "hot-files" | "hot_files" => {
-            let base = flag_text(flags, "base");
+            if let Some(raw_base) = flags.get("base") {
+                if raw_base.trim().is_empty() {
+                    return fail("InvalidArguments", "--base requires a branch or commit ref");
+                }
+            }
+            let base = flags.get("base").map(String::as_str);
             let directory = flag_text(flags, "directory");
             let min_branches = flag_text(flags, "min-branches")
                 .or_else(|| flag_text(flags, "min_branches"))

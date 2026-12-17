@@ -103,10 +103,19 @@ pub fn report(
             ]);
         }
     }
-    let dir_prefix = directory
-        .map(|d| d.replace('\\', "/"))
-        .map(|d| d.trim().trim_matches('/').to_string())
-        .filter(|d| !d.is_empty());
+    let dir_prefix = directory.and_then(|d| {
+        let slashed = d.replace('\\', "/");
+        let mut s = slashed.trim();
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        }
+        let s = s.trim_matches('/');
+        if s.is_empty() || s == "." {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    });
     let min_branches = min_branches.max(1);
     let journal = crate::api::read_journal(root, None);
     let journal_entries_read = journal.len();

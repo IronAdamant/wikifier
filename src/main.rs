@@ -95,6 +95,21 @@ fn main() -> ExitCode {
             continue;
         }
         if let Some(key) = a.strip_prefix("--") {
+            if let Some((k, v)) = key.split_once('=') {
+                flags.insert(k.to_string(), v.to_string());
+                i += 1;
+                continue;
+            }
+            if key == "base" {
+                if i + 1 < args.len() {
+                    flags.insert(key.to_string(), args[i + 1].clone());
+                    i += 2;
+                } else {
+                    flags.insert(key.to_string(), String::new());
+                    i += 1;
+                }
+                continue;
+            }
             if i + 1 < args.len() && !args[i + 1].starts_with('-') {
                 flags.insert(key.to_string(), args[i + 1].clone());
                 i += 2;
@@ -269,7 +284,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "search-journal" => ("search-journal [TEXT] [--file F]", "Journal entries whose path or reason contains TEXT."),
         "list-paths" => ("list-paths [PREFIX] [--depth N|--recursive] [--max-files N]", "The folder card for PREFIX: its files and subfolders."),
         "cycles" => ("cycles [--max-items N] [--no-analysis]", "Import cycles with break hints and the most depended-on files."),
-        "hot-files" => ("hot-files [--base REF] [--min-branches N] [--limit N]", "Files changed across multiple live git branches, ranked with change-journal hits."),
+        "hot-files" => ("hot-files [--base REF] [--min-branches N] [--limit N] [--directory DIR]", "Files changed across multiple live git branches, ranked with change-journal hits."),
         "journal" => ("journal [YYYY-MM-DD] [--limit N]", "Journal entries for one day (today by default)."),
         "issues" => ("issues", "The same actions list as suggest-next."),
         "update-maps" => ("update-maps [--full] [--directory D] [--max-files N] [--stream] [--quiet] [--add-uncovered]", "Parse changed files and rewrite the dependency map, library.md, and folder cards."),
@@ -291,7 +306,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "metrics-snapshot" => ("metrics-snapshot", "Write health counts to .wikifier_staging/metrics_latest.json and append them to metrics_history.jsonl."),
         "ready" => ("ready [--json]", "One line: is the map ready (ready, empty, stale or damaged), what it holds, and the call that fixes it. Exit 0 either way."),
         "list-core-tools" => ("list-core-tools", "The daily core tools and the full MCP tool list."),
-        "init" => ("init [DIR] [--layout contained|root] [--no-copy] [--no-gitignore]", "Create the path lists, empty health, pending, library, journal, and index.html in DIR (or --target). A new project keeps them under .wikifier/ (layout contained); a project that already has them in its root keeps that layout. In a git repo, adds a marked .gitignore block for the files that are neither tracked nor ignored."),
+        "init" => ("init [DIR] [--layout contained|root] [--no-copy] [--no-gitignore]", "Create the path lists, empty health, pending, library, journal, and index.html in DIR (or --target). A new project keeps them under .wikifier/ (layout contained); a project that already has them in its root keeps that layout. In a git repo, writes untracked state exclusions to .git/info/exclude without modifying .gitignore."),
         "monitor" => ("monitor [--interval SECONDS]", "Repeat check-changes and the modularity pass until stopped. Default interval is health_interval_s from .wikifier/config (30s). Does not run update-maps."),
         "serve" => ("serve [PORT]", "Serve the dashboard and its read-only JSON API on 127.0.0.1 (default port 8787)."),
         "daemon" => ("daemon start|stop|status|run", "Background loop. The cheap health and modularity pass uses health_interval_s (or WIKIFIER_POLL_INTERVAL). update-maps stays on maps_interval_s (or WIKIFIER_DAEMON_MAPS_INTERVAL, default 600s)."),

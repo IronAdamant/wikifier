@@ -266,7 +266,7 @@ cargo build --release --locked
 
 ### Documentation
 
-- **[AGENTS.md](AGENTS.md)** — Single-file agent guide (architecture map, hard invariants, Section 2 schemas, dogfood workflow, gotchas)
+- **[AGENTS.md](AGENTS.md)** — Single-file agent guide (architecture map, hard invariants, tool schemas, dogfood workflow, gotchas)
 - [`skills/run.md`](skills/run.md) — Agent Protocol v0.7: daily loop, readiness, JSON shapes, and every command
 - [`GLOSSARY.md`](GLOSSARY.md) — Canonical status terms, verification labels, hygiene codes, and 6 entropy vectors
 - [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/spec.md`](docs/spec.md), [`CHANGELOG.md`](CHANGELOG.md), [Releases](https://github.com/IronAdamant/wikifier/releases)

@@ -16,7 +16,7 @@ use crate::scope::{
 };
 
 type IndexStamp = Option<((u32, u32), u64)>;
-type ExcludeStamp = Option<(u128, u64)>;
+type ExcludeStamp = Option<String>;
 
 #[derive(Clone)]
 struct CachedTracked {
@@ -29,8 +29,8 @@ struct CachedTracked {
 
 fn exclude_stamp(root: &Path) -> ExcludeStamp {
     let path = crate::worktree::state(root, "exclude_patterns.txt");
-    let meta = fs::metadata(path).ok()?;
-    crate::cache::stamp_of(&meta)
+    let bytes = fs::read(path).ok()?;
+    Some(crate::velum::crypto::sha256_hex(&bytes))
 }
 
 fn tracked_snapshot(root: &Path) -> (Vec<String>, Vec<String>) {
@@ -145,13 +145,21 @@ pub(crate) fn git_ignored_set(root: &Path, rels: &[String]) -> HashSet<String> {
     else {
         return HashSet::new();
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for rel in rels {
-            let _ = stdin.write_all(rel.as_bytes());
-            let _ = stdin.write_all(b"\0");
-        }
+    let writer = child.stdin.take().map(|mut stdin| {
+        let payload: Vec<u8> = rels
+            .iter()
+            .flat_map(|r| r.as_bytes().iter().copied().chain(std::iter::once(0u8)))
+            .collect();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            drop(stdin);
+        })
+    });
+    let out = child.wait_with_output();
+    if let Some(handle) = writer {
+        let _ = handle.join();
     }
-    let Ok(out) = child.wait_with_output() else {
+    let Ok(out) = out else {
         return HashSet::new();
     };
     if !out.status.success() && out.status.code() != Some(1) {
