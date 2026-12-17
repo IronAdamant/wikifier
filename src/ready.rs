@@ -25,23 +25,16 @@ pub fn ready(root: &Path) -> Json {
     let sc = scope::detect(root);
     let paths = crate::cache::all_paths(root);
     let (state, summary, fix): (&str, String, Option<String>) = if sc.container {
-        let long = format!(
-            "{} looks like a container of {} projects, not one project",
-            root.display(),
-            sc.child_count
-        );
-        let short = format!(
-            "this folder looks like a container of {} projects, not one project",
-            sc.child_count
-        );
+        // A folder of projects is not refused: a lookup whose file path starts with a
+        // project's folder, or that passes project_root, answers for that project.
+        let first = sc.child_sample.first().cloned().unwrap_or_default();
         (
-            "damaged",
-            if long.len() <= SUMMARY_CAP {
-                long
-            } else {
-                short
-            },
-            Some("start the server in one project folder".to_string()),
+            "ready",
+            format!(
+                "a folder of {} projects, not one: a lookup answers for the project its file path starts with ({first}/...) or its project_root names",
+                sc.child_count
+            ),
+            None,
         )
     } else if !sc.missing_dirs.is_empty() {
         (
@@ -127,6 +120,16 @@ pub fn ready(root: &Path) -> Json {
         clauses.push((4, format!("scope: {}", scope_text(&sc))));
         ("ready", fit(clauses), fix)
     };
+    let behind_commits = if paths.is_empty() || sc.container {
+        None
+    } else {
+        fresh::behind_commits(root)
+    };
+    let analysed_at = if paths.is_empty() || sc.container {
+        None
+    } else {
+        fresh::analysed_at(root)
+    };
     Json::obj(vec![
         ("success", Json::Bool(true)),
         ("tool", Json::String("wikifier".into())),
@@ -135,6 +138,14 @@ pub fn ready(root: &Path) -> Json {
         ("state", Json::String(state.into())),
         ("summary", Json::String(summary)),
         ("fix", fix.map(Json::String).unwrap_or(Json::Null)),
+        (
+            "behind_commits",
+            behind_commits.map(Json::Int).unwrap_or(Json::Null),
+        ),
+        (
+            "analysed_at",
+            analysed_at.map(Json::String).unwrap_or(Json::Null),
+        ),
     ])
 }
 

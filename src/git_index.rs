@@ -28,7 +28,7 @@ pub(crate) struct GitIndex {
 }
 
 /// The git dir of a checkout: `.git` itself, or the `gitdir:` its `.git` file names.
-fn git_dir(checkout: &Path) -> Option<PathBuf> {
+pub(crate) fn git_dir(checkout: &Path) -> Option<PathBuf> {
     let dot = checkout.join(".git");
     if dot.is_dir() {
         return Some(dot);
@@ -94,6 +94,17 @@ impl GitIndex {
         let written = mtime_of(&fs::metadata(&path).ok()?)?;
         let data = fs::read(&path).ok()?;
         GitIndex::parse(&data, oid_len(&dir), written)
+    }
+
+    /// Every path the index holds, `/`-separated and relative to the checkout.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// The index file's identity for a cache: its mtime and length.
+    pub(crate) fn stamp(checkout: &Path) -> Option<((u32, u32), u64)> {
+        let meta = fs::metadata(git_dir(checkout)?.join("index")).ok()?;
+        Some((mtime_of(&meta)?, meta.len()))
     }
 
     fn parse(data: &[u8], oid_len: usize, written: (u32, u32)) -> Option<GitIndex> {

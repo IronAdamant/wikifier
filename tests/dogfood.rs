@@ -279,6 +279,7 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
     let mut dependents = string_list(&prep, "dependents");
     dependents.sort();
     let expected = vec![
+        "src/hot_files.rs",
         "src/lib.rs",
         "src/main.rs",
         "src/mcp.rs",
@@ -305,6 +306,7 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
         "tests/protocol_v07.rs",
         "tests/robustness.rs",
         "tests/round3.rs",
+        "tests/round6.rs",
         "tests/rust_reexports.rs",
         "tests/section2_evolution.rs",
         "tests/skip_maps.rs",

@@ -1,5 +1,5 @@
-//! Round 3 (field report): a scope that leaves a source folder out says so (Specula's
-//! `tools/`), readers build the map on first use and never answer "empty" for a file the
+//! Round 3 (field report): a scope that leaves a source folder out says so (a
+//! workspace's `tools/`), readers build the map on first use and never answer "empty" for a file the
 //! map does not cover, `project_root` is optional, `ready --json`, `record_changes` at a
 //! merge, and a worktree made by real git.
 
@@ -87,9 +87,9 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-/// A workspace shaped like Specula: members under `crates/`, `games/` and `tools/`, and a
-/// `map_paths.txt` written before `tools/` existed (as `init` wrote Specula's in M0).
-fn specula_like(name: &str) -> PathBuf {
+/// A Cargo workspace: members under `crates/`, `games/` and `tools/`, and a
+/// `map_paths.txt` written before `tools/` existed (as `init` wrote it for a field report's project).
+fn workspace_like(name: &str) -> PathBuf {
     let root = scratch(name);
     write(
         &root,
@@ -125,7 +125,7 @@ fn specula_like(name: &str) -> PathBuf {
 
 #[test]
 fn a_source_folder_outside_the_scope_is_named_and_can_be_added() {
-    let root = specula_like("uncovered");
+    let root = workspace_like("uncovered");
     let first = api::update_maps(&root);
     assert!(ok(&first), "{first}");
     // Before: the map holds crates and games only.
@@ -178,8 +178,8 @@ fn a_source_folder_outside_the_scope_is_named_and_can_be_added() {
 }
 
 #[test]
-fn a_fresh_init_of_a_specula_shaped_project_includes_tools() {
-    let root = specula_like("init-tools");
+fn a_fresh_init_of_a_workspace_includes_tools() {
+    let root = workspace_like("init-tools");
     fs::remove_file(root.join("map_paths.txt")).unwrap();
     fs::remove_file(root.join("monitored_paths.txt")).unwrap();
     let init = dispatch("init", &root, &[], &flags(&[("layout", "root")]));
@@ -401,7 +401,7 @@ fn project_root_is_optional_and_a_wrong_one_says_what_was_used() {
 
 #[test]
 fn ready_says_empty_then_ready_then_names_the_folder_left_out() {
-    let root = specula_like("ready");
+    let root = workspace_like("ready");
     let run = |envs: &[(&str, &str)]| -> Json {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wikifier"));
         cmd.args(["ready", "--json"])

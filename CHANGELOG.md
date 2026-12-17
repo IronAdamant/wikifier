@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [Unreleased]
+
+### Added
+
+- **Cross-branch hot-files report (`hot_files` / `wikifier hot-files`, `src/hot_files.rs`)**: Lists files modified across multiple live local git branches since their merge-base with the base branch, ranked by branch count and change-journal hits (with `last_reason`), so an agent or lead can spot shared registry files likely to conflict at merge. Returns `why_empty` explaining how many branches and journal entries were checked when none meet the threshold. (`tests/fixtures/mcp_default.jsonl` updated to include `hot_files` in `tools/list`, and `tests/dogfood.rs` lists `src/hot_files.rs` among `src/api.rs` dependents.)
+- **`behind_commits` and `analysed_at` in `ready --json`**: Reports how many commits git `HEAD` is ahead of the stored map and the ISO-8601 UTC timestamp when the map was last analysed (`src/fresh.rs`, `src/ready.rs`).
+- **`why_empty` and `scope_prefixes` on empty or unmapped lookups**: `get_dependents`, `get_dependencies`, and `list_paths` now attach `why_empty` (and `scope_prefixes` on `NotInMap`) explaining which mapped folders were read and why no matches were returned.
+
+### Changed
+
+- **Automatic git-tracked scope (`src/scope.rs`, `src/git_index.rs`)**: Every top-level folder containing a git-tracked source file (such as a `tools/` folder added after `init` wrote `map_paths.txt`) is included in the map automatically unless excluded in `exclude_patterns.txt`. Scope replies include `from_git` naming folders added by this rule.
+- **Zero-setup first MCP call without `project_root` (`src/mcp.rs`, `src/scope.rs`)**: `file` accepts common aliases (`path`, `file_path`, `filepath`, `filename`), a file path prefixed with a child project folder resolves that project automatically from a container directory, and an absolute file path outside the server's working directory resolves its enclosing git repository automatically when `project_root` is omitted.
+- **Clean `git status` on `init` and refresh (`src/layout.rs`, `src/api.rs`)**: Both `contained` and `root` layouts register untracked Wikifier state in `.git/info/exclude` (never modifying `.gitignore`), covering generated files (`library.md`, `file_health.*`, `pending_updates.md`, `index.html`, and `.wikifier/`) so `init`, `update-maps`, and read refreshes leave `git status` clean. Read-only lookups never overwrite git-tracked map/health documents.
+
+### Removed
+
+- **Legacy SQLite/JSON cache importer (`src/legacy_cache.rs`)**: Removed the pre-Rust `import_cache.sqlite` (which shelled out to `sqlite3`) and `import_cache.json` one-way importer. What is lost: automatic migration from pre-Rust SQLite/JSON caches; projects now build the native `wk_cache` directly on first read or `update-maps`.
+
+---
 ## [5.10.0] - 2026-12-14
 
 ### Changed

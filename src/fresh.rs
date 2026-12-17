@@ -33,27 +33,75 @@ pub enum Verdict {
     Behind,
 }
 
-/// The commit `root`'s checkout is on, read from `.git` without running git. `None` for a
-/// directory that is not a git checkout (a worktree's `.git` is a file), a repository format
-/// this reader does not know, or a branch that has no commit yet.
+/// The commit `root`'s checkout (or worktree) is on, read from `.git` without running git.
+/// `None` for a directory that is not a git checkout, a repository format this reader does
+/// not know, or a branch that has no commit yet.
 pub fn head_sha(root: &Path) -> Option<String> {
-    let dir = root.join(".git");
-    if !dir.is_dir() {
-        return None;
-    }
+    let dir = crate::git_index::git_dir(root)?;
+    let common = match fs::read_to_string(dir.join("commondir")) {
+        Ok(rel) => dir.join(rel.trim()),
+        Err(_) => dir.clone(),
+    };
     let head = fs::read_to_string(dir.join("HEAD")).ok()?;
     let head = head.trim();
     let sha = match head.strip_prefix("ref:") {
         None => head.to_string(),
         Some(name) => {
             let name = name.trim();
-            match fs::read_to_string(dir.join(name)) {
+            match fs::read_to_string(dir.join(name))
+                .or_else(|_| fs::read_to_string(common.join(name)))
+            {
                 Ok(text) => text.trim().to_string(),
-                Err(_) => packed_ref(&dir, name)?,
+                Err(_) => packed_ref(&common, name)?,
             }
         }
     };
     (sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+}
+
+/// How many commits git HEAD is ahead of the commit the map was built at.
+/// `Some(0)` when equal, `None` when not in git or no recorded commit.
+pub fn behind_commits(root: &Path) -> Option<i64> {
+    let then = crate::maps_out::read_status(root)
+        .get("head")
+        .and_then(|h| h.as_str())
+        .map(str::to_string)?;
+    let now = head_sha(root)?;
+    if then == now {
+        return Some(0);
+    }
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-list", "--count", &format!("{then}..{now}")])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// ISO-8601 UTC timestamp of when the stored map was last analysed.
+pub fn analysed_at(root: &Path) -> Option<String> {
+    let status = crate::maps_out::read_status(root);
+    if let Some(at) = status
+        .get("analysed_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(at.to_string());
+    }
+    let path = crate::worktree::staging(root).join("incremental_status.json");
+    let secs = mtime(&path)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(crate::timeutil::format_utc_iso(secs))
 }
 
 fn packed_ref(git_dir: &Path, name: &str) -> Option<String> {

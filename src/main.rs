@@ -269,6 +269,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "search-journal" => ("search-journal [TEXT] [--file F]", "Journal entries whose path or reason contains TEXT."),
         "list-paths" => ("list-paths [PREFIX] [--depth N|--recursive] [--max-files N]", "The folder card for PREFIX: its files and subfolders."),
         "cycles" => ("cycles [--max-items N] [--no-analysis]", "Import cycles with break hints and the most depended-on files."),
+        "hot-files" => ("hot-files [--base REF] [--min-branches N] [--limit N]", "Files changed across multiple live git branches, ranked with change-journal hits."),
         "journal" => ("journal [YYYY-MM-DD] [--limit N]", "Journal entries for one day (today by default)."),
         "issues" => ("issues", "The same actions list as suggest-next."),
         "update-maps" => ("update-maps [--full] [--directory D] [--max-files N] [--stream] [--quiet] [--add-uncovered]", "Parse changed files and rewrite the dependency map, library.md, and folder cards."),

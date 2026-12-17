@@ -45,10 +45,12 @@ fn nothing_starts_or_names_the_old_python_implementation() {
         ["PYTHON", "PATH"].concat(),
         ["24812", "ef"].concat(),
         ["Command::new(\"", "python"].concat(),
+        ["Command::new(\"", "sqlite3"].concat(),
+        ["legacy_", "cache"].concat(),
         ["wikifier", "-py"].concat(),
     ];
     let mut files = Vec::new();
-    for dir in [".github", "scripts", "tests", "benches", "examples"] {
+    for dir in ["src", ".github", "scripts", "tests", "benches", "examples"] {
         files_under(&repo().join(dir), &mut files);
     }
     let me = repo().join("tests").join("no_legacy.rs");

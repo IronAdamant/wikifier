@@ -54,6 +54,7 @@ pub const MCP_TOOLS: &[&str] = &[
     "get_dependencies",
     "get_dependents",
     "get_cycles",
+    "hot_files",
     "get_resolution_diagnostics",
     "get_file_wiki",
     "get_files_needing_attention",
@@ -187,9 +188,12 @@ pub fn lookup_only_note() -> String {
 /// seconds) instead of answering from nothing. A build that cannot run, or finds no
 /// files, is an error-shaped answer that names the cause and the next call.
 fn ensure_map(root: &Path) -> Result<(), Json> {
-    let _ = crate::legacy_cache::import_if_empty(root);
     if !cache::all_paths(root).is_empty() {
         return Ok(());
+    }
+    let scope = scope::detect_lean(root);
+    if scope.container {
+        return Err(fail("NotOneProject", scope::container_note(root, &scope)));
     }
     let built = update_maps_lookup(
         root,
@@ -254,6 +258,21 @@ fn not_in_map_note(root: &Path, rel: &str) -> String {
     note
 }
 
+/// The `NotInMap` answer: the reason as `error` and as `why_empty` (the lookup's list would
+/// be empty because the file is not mapped, not because nothing imports it), and the
+/// folders that are in the map as `scope_prefixes`.
+fn not_in_map(root: &Path, rel: &str) -> Json {
+    let note = not_in_map_note(root, rel);
+    let scope = scope::detect_lean(root);
+    let mut value = fail("NotInMap", note.clone());
+    value.insert("why_empty", Json::String(note));
+    value.insert(
+        "scope_prefixes",
+        Json::Array(scope.prefixes.iter().cloned().map(Json::String).collect()),
+    );
+    value
+}
+
 /// A lookup on a path that is not in the map. `strict` (dependents, dependencies) refuses
 /// any path the map does not hold, even one on disk: an empty dependents list must only
 /// ever mean "mapped, and nothing imports it". A lenient lookup lets a file that exists on
@@ -293,7 +312,7 @@ fn unknown_file(root: &Path, rel: &str, strict: bool) -> Option<Json> {
         return None;
     }
     if on_disk {
-        return Some(fail("NotInMap", not_in_map_note(root, rel)));
+        return Some(not_in_map(root, rel));
     }
     Some(fail(
         "FileNotFound",
@@ -404,6 +423,10 @@ fn scope_json(scope: &Scope) -> Json {
         (
             "prefixes",
             Json::Array(scope.prefixes.iter().cloned().map(Json::String).collect()),
+        ),
+        (
+            "from_git",
+            Json::Array(scope.from_git.iter().cloned().map(Json::String).collect()),
         ),
         (
             "warnings",
@@ -552,10 +575,7 @@ fn update_maps_inner(
             ("files_remaining_dirty", Json::Int(0)),
             ("edges", Json::Array(vec![])),
             ("scope", scope_json(&scope)),
-            (
-                "message",
-                Json::String("container root refused; target one child project".into()),
-            ),
+            ("message", Json::String(scope::container_note(root, &scope))),
         ]);
     }
     if let Some(dir) = run
@@ -794,9 +814,11 @@ fn update_maps_inner(
         warnings.push(format!("rust export signatures: {err}"));
     }
     // A lookup that builds the map in a project with no Wikifier documents keeps to the
-    // cache: it writes no `file_health.*` and no `library.md` (5.7.1).
-    let documents = !lookup || crate::layout::opted_in(root);
-    if lookup && !documents {
+    // cache: it writes no `file_health.*` and no `library.md` (5.7.1). A lookup also never
+    // overwrites git-tracked documents, so a read call cannot dirty `git status`.
+    let documents =
+        !lookup || (crate::layout::opted_in(root) && !crate::layout::has_tracked_docs(root));
+    if lookup && !crate::layout::opted_in(root) {
         note_lookup_only();
     }
     if documents {
@@ -817,6 +839,11 @@ fn update_maps_inner(
             warnings.push(format!("map artifacts: {err}"));
         }
     }
+    // Keep untracked generated files excluded in `.git/info/exclude` so `update-maps` and
+    // refreshes leave `git status` clean without modifying `.gitignore`.
+    if documents && !crate::worktree::is_overlay(root) {
+        let _ = crate::layout::ensure_gitignore(root, INDEX_HTML);
+    }
     let map_complete = files_remaining_dirty == 0;
     let mut status = Json::obj(vec![
         ("map_complete", Json::Bool(map_complete)),
@@ -828,6 +855,7 @@ fn update_maps_inner(
             Json::String(run.directory.clone().unwrap_or_default()),
         ),
         ("parser", Json::String("regex+reexport".into())),
+        ("analysed_at", Json::String(crate::timeutil::utc_iso())),
     ]);
     // The commit the whole map matches. A run limited to one folder or a file budget does not
     // move it: the older commit stays, so the next reader finishes the job.
@@ -1221,7 +1249,6 @@ fn render_dependency_report(
 }
 
 pub fn dependency_report(root: &Path, rel: &str, full: bool) -> Json {
-    let _ = crate::legacy_cache::import_if_empty(root);
     let rel = scope::rel_arg(root, rel);
     let rel = rel.as_str();
     if rel.is_empty() {
@@ -1235,7 +1262,7 @@ pub fn dependency_report(root: &Path, rel: &str, full: bool) -> Json {
         note_lookup_only();
         if !map.contains(rel) {
             return if root.join(rel).exists() {
-                fail("NotInMap", not_in_map_note(root, rel))
+                not_in_map(root, rel)
             } else {
                 missing_file_error(root, rel)
             };
@@ -1293,7 +1320,6 @@ fn edge_record(edge: &cache::InternalEdge, full: bool, in_cycle: bool) -> Json {
 }
 
 pub fn load_dependents(root: &Path, rel: &str) -> Json {
-    let _ = crate::legacy_cache::import_if_empty(root);
     let rel = scope::rel_arg(root, rel);
     let rel = rel.as_str();
     if rel.is_empty() {
@@ -1307,33 +1333,61 @@ pub fn load_dependents(root: &Path, rel: &str) -> Json {
         note_lookup_only();
         if !map.contains(rel) {
             return if root.join(rel).exists() {
-                fail("NotInMap", not_in_map_note(root, rel))
+                not_in_map(root, rel)
             } else {
                 missing_file_error(root, rel)
             };
         }
         let srcs = map.dependents(rel);
-        return ok(vec![
+        let mut out = ok(vec![
             ("file", Json::String(rel.into())),
             (
                 "dependents",
-                Json::Array(srcs.into_iter().map(Json::String).collect()),
+                Json::Array(srcs.iter().cloned().map(Json::String).collect()),
             ),
         ]);
+        if srcs.is_empty() {
+            let scope = scope::detect_lean(root);
+            out.insert(
+                "why_empty",
+                Json::String(empty_dependents_note(&scope, map.len(), rel)),
+            );
+        }
+        return out;
     }
     if let Some(err) = unknown_file(root, rel, true) {
         return err;
     }
     match cache::load_dependents(root, rel) {
-        Ok(srcs) => ok(vec![
-            ("file", Json::String(rel.into())),
-            (
-                "dependents",
-                Json::Array(srcs.into_iter().map(Json::String).collect()),
-            ),
-        ]),
+        Ok(srcs) => {
+            let mut out = ok(vec![
+                ("file", Json::String(rel.into())),
+                (
+                    "dependents",
+                    Json::Array(srcs.iter().cloned().map(Json::String).collect()),
+                ),
+            ]);
+            if srcs.is_empty() {
+                let scope = scope::detect_lean(root);
+                let total = cache::all_paths(root).len();
+                out.insert(
+                    "why_empty",
+                    Json::String(empty_dependents_note(&scope, total, rel)),
+                );
+            }
+            out
+        }
         Err(e) => fail("CacheError", e),
     }
+}
+
+fn empty_dependents_note(scope: &Scope, mapped_files: usize, rel: &str) -> String {
+    let where_from = if scope.full_tree || scope.prefixes.is_empty() {
+        "the whole tree".to_string()
+    } else {
+        scope.prefixes.join(", ")
+    };
+    format!("read {mapped_files} mapped files across {where_from}; no mapped file imports {rel}")
 }
 
 pub fn list_paths(root: &Path, prefix: &str) -> Json {
@@ -1341,7 +1395,6 @@ pub fn list_paths(root: &Path, prefix: &str) -> Json {
 }
 
 pub fn list_paths_at(root: &Path, prefix: &str, depth: i64, max_files: Option<usize>) -> Json {
-    let _ = crate::legacy_cache::import_if_empty(root);
     let pref = prefix.trim_matches('/');
     let mut paths = if crate::ephemeral::is_unopted_empty(root) {
         let all = match crate::ephemeral::collect_paths(root) {
@@ -1359,7 +1412,7 @@ pub fn list_paths_at(root: &Path, prefix: &str, depth: i64, max_files: Option<us
         cache::list_prefix(root, prefix).unwrap_or_default()
     };
     if paths.is_empty() && !pref.is_empty() {
-        return fail("NotInMap", not_in_map_note(root, pref));
+        return not_in_map(root, pref);
     }
     if depth <= 0 {
         let mut truncated = false;
@@ -1474,7 +1527,6 @@ pub fn session_bootstrap_with(root: &Path, directory: Option<&str>, all_alerts: 
             ("scope", scope_json(&scope)),
         ]);
     }
-    let legacy_warning = crate::legacy_cache::import_if_empty(root).ok().flatten();
     let unopted_ephemeral = crate::ephemeral::is_unopted_empty(root);
     let (mut file_names, map_index) = if unopted_ephemeral {
         let mut names: Vec<String> = scope::collect(root, &scope)
@@ -1539,9 +1591,6 @@ pub fn session_bootstrap_with(root: &Path, directory: Option<&str>, all_alerts: 
         ),
         ("scope", scope_json(&scope)),
     ]);
-    if let Some(warning) = legacy_warning {
-        value.insert("warnings", Json::Array(vec![Json::String(warning)]));
-    }
     let status = crate::maps_out::read_status(root);
     if let Some(Json::Int(n)) = status.get("files_remaining_dirty") {
         value.insert("files_remaining_dirty", Json::Int(*n));
@@ -2054,7 +2103,6 @@ const NOTHING_TRACKED: &str =
 pub fn prepare_edit(root: &Path, file: &str) -> Json {
     let rel = scope::rel_arg(root, file);
     let rel = rel.as_str();
-    let _ = crate::legacy_cache::import_if_empty(root);
     if rel.is_empty() {
         return empty_file_error();
     }
@@ -2606,7 +2654,6 @@ pub fn cycles(root: &Path) -> Json {
 }
 
 pub fn cycles_view(root: &Path, analysis: bool, max_items: Option<usize>) -> Json {
-    let _ = crate::legacy_cache::import_if_empty(root);
     if crate::ephemeral::is_unopted_empty(root) {
         let map = match crate::ephemeral::EphemeralMap::build(root) {
             Ok(map) => map,
@@ -3853,7 +3900,6 @@ pub fn healing_stats(root: &Path) -> Json {
 }
 
 pub fn resolution_diagnostics(root: &Path) -> Json {
-    let _ = crate::legacy_cache::import_if_empty(root);
     let mut notes = Vec::new();
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut low = Vec::new();
@@ -5036,6 +5082,17 @@ pub(crate) fn dispatch_main(
             let max_items = Cap::from_flags(flags, &["max-items", "max_items"]).max();
             cycles_view(root, !flag_on(flags, "no-analysis"), max_items)
         }
+        "hot-files" | "hot_files" => {
+            let base = flag_text(flags, "base");
+            let min_branches = flag_text(flags, "min-branches")
+                .or_else(|| flag_text(flags, "min_branches"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(crate::hot_files::DEFAULT_MIN_BRANCHES);
+            let limit = flag_text(flags, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(crate::hot_files::DEFAULT_LIMIT);
+            crate::hot_files::report(root, base, min_branches, limit)
+        }
         "verify-wikis" | "verify_wikis" => {
             let prefix = flag_text(flags, "directory")
                 .map(|s| s.to_string())
@@ -5262,6 +5319,7 @@ pub const CLI_COMMANDS: &[&str] = &[
     "search-journal",
     "list-paths",
     "cycles",
+    "hot-files",
     "journal",
     "issues",
     "update-maps",

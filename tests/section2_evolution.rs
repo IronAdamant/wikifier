@@ -100,12 +100,17 @@ fn walk_tree(root: &Path) -> Vec<String> {
 }
 
 #[test]
-fn contained_init_excludes_only_staging_in_git_info_exclude() {
-    let root = scratch("durability-split");
+fn contained_init_excludes_state_in_git_info_exclude_and_keeps_tree_clean() {
+    let root = scratch("clean-exclude");
     git_ok(&root, &["init", "-q"]);
     write(&root, ".gitignore", "*.tmp\n");
     write(&root, "src/lib.rs", "pub fn alpha() -> i32 { 1 }\n");
     write(&root, "src/lib.rs.wiki.md", "Documents `alpha`.\n");
+    git_ok(
+        &root,
+        &["add", ".gitignore", "src/lib.rs", "src/lib.rs.wiki.md"],
+    );
+    git_ok(&root, &["commit", "-q", "-m", "start"]);
 
     let init = dispatch("init", &root, &[], &BTreeMap::new());
     assert!(ok(&init), "{init}");
@@ -115,50 +120,55 @@ fn contained_init_excludes_only_staging_in_git_info_exclude() {
         ".gitignore must not be modified in contained layout"
     );
     let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("/.wikifier/staging/"), "{exclude}");
-    assert!(!exclude.contains("\n/.wikifier/\n"), "{exclude}");
+    assert!(exclude.contains("/.wikifier/"), "{exclude}");
+    assert!(
+        git_ok(&root, &["status", "--porcelain"]).trim().is_empty(),
+        "init must leave git status clean"
+    );
 
     assert!(ok(&api::update_maps(&root)));
+    assert!(
+        git_ok(&root, &["status", "--porcelain"]).trim().is_empty(),
+        "update-maps must leave git status clean"
+    );
     assert!(ok(&api::record_change(
         &root,
         "src/lib.rs",
         "initial rationale"
     )));
+    assert!(
+        git_ok(&root, &["status", "--porcelain"]).trim().is_empty(),
+        "record_change must leave git status clean"
+    );
 
-    // Rebuildable staging cache is ignored by git.
+    // Generated state under .wikifier/ is excluded, while per-file wikis beside source stay trackable.
     assert!(
         git_out(&root, &["check-ignore", ".wikifier/staging/wk_cache"])
             .status
             .success(),
         ".wikifier/staging/ must be git-ignored"
     );
-    // Durable institutional memory stays Git-trackable.
-    for durable in [
-        ".wikifier/journal",
-        ".wikifier/file_health.json",
-        ".wikifier/map_paths.txt",
-        "src/lib.rs.wiki.md",
-    ] {
-        assert!(
-            !git_out(&root, &["check-ignore", durable]).status.success(),
-            "{durable} must remain Git-trackable"
-        );
-    }
+    assert!(
+        !git_out(&root, &["check-ignore", "src/lib.rs.wiki.md"])
+            .status
+            .success(),
+        "src/lib.rs.wiki.md must remain Git-trackable"
+    );
+    // Files under .wikifier/ can still be explicitly tracked with `git add -f`.
     git_ok(
         &root,
         &[
             "add",
+            "-f",
             ".wikifier/journal",
             ".wikifier/file_health.json",
             ".wikifier/map_paths.txt",
-            "src/lib.rs.wiki.md",
         ],
     );
     let staged = git_ok(&root, &["diff", "--cached", "--name-only"]);
     assert!(staged.contains(".wikifier/file_health.json"), "{staged}");
     assert!(staged.contains(".wikifier/map_paths.txt"), "{staged}");
     assert!(staged.contains(".wikifier/journal/"), "{staged}");
-    assert!(staged.contains("src/lib.rs.wiki.md"), "{staged}");
     assert!(!staged.contains(".wikifier/staging"), "{staged}");
     let _ = fs::remove_dir_all(&root);
 }

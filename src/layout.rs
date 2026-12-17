@@ -13,10 +13,9 @@
 //! files in the root keeps working unchanged. `init` picks the layout once (see
 //! [`init_choice`]).
 //!
-//! [`ensure_gitignore`] registers rebuildable `.wikifier/staging/` in `.git/info/exclude`
-//! for the contained layout (leaving durable `.wikifier/journal/`, `file_health.json`,
-//! `map_paths.txt`, and `*.wiki.md` Git-trackable), or adds a marked `.gitignore` block
-//! for legacy root-layout projects.
+//! [`ensure_gitignore`] registers untracked Wikifier state in `.git/info/exclude`
+//! (never modifying `.gitignore`), so `init` and refreshes leave `git status` clean.
+//! Any file a project tracks in git stays tracked.
 
 use std::collections::HashMap;
 use std::fs;
@@ -247,19 +246,25 @@ pub(crate) fn write_layout(root: &Path, layout: Layout) -> Result<bool, String> 
     result
 }
 
-/// What `init` may ignore, anchored to the project root.
+/// What `init` and refreshes exclude in `.git/info/exclude`, anchored to the project root.
 ///
-/// In the contained layout, ONLY the rebuildable `.wikifier/staging/` cache is excluded
-/// (via `.git/info/exclude`), leaving durable institutional memory (`.wikifier/journal/`,
-/// `file_health.json`, `map_paths.txt`, and `*.wiki.md`) Git-trackable.
+/// - In the `contained` layout, `/.wikifier/` covers every generated and state file under
+///   `.wikifier/` so `git status` stays clean (files explicitly tracked with `git add -f`
+///   remain tracked).
+/// - In the `root` layout, every untracked generated/state file is listed; `index.html` is
+///   only included when it matches the dashboard Wikifier writes.
 fn gitignore_candidates(root: &Path, dashboard: &str) -> Vec<String> {
     if contained(root) {
-        return vec!["/.wikifier/staging/".to_string()];
+        return vec!["/.wikifier/".to_string()];
     }
     let mut out = vec!["/.wikifier/".to_string(), "/.wikifier_staging/".to_string()];
     for name in RELOCATED {
         let path = root.join(name);
-        if !path.exists() {
+        let generated = matches!(
+            *name,
+            "file_health.json" | "file_health.md" | "library.md" | "pending_updates.md"
+        );
+        if !path.exists() && !generated {
             continue;
         }
         // A root index.html is ignored only when it is the dashboard init wrote.
@@ -319,13 +324,23 @@ fn git_info_exclude_path(root: &Path) -> Option<PathBuf> {
     Some(git_dir.join("info").join("exclude"))
 }
 
-/// Register rebuildable Wikifier cache paths for a git work tree.
-///
-/// - In the `contained` layout, writes ONLY `/.wikifier/staging/` into `.git/info/exclude`
-///   without touching `.gitignore`, so durable institutional memory (`.wikifier/journal/`,
-///   `file_health.json`, `map_paths.txt`, `*.wiki.md`) stays Git-trackable.
-/// - In the legacy `root` layout, adds a marked block to `root/.gitignore` for untracked,
-///   unignored state files.
+/// True when git tracks any of Wikifier's generated map/health documents in `root`.
+/// A read-only lookup skips rewriting tracked documents so it never dirties `git status`.
+pub(crate) fn has_tracked_docs(root: &Path) -> bool {
+    let names = [
+        display(root, "library.md"),
+        display(root, "file_health.md"),
+        display(root, "file_health.json"),
+    ];
+    let mut args = vec!["ls-files", "--"];
+    args.extend(names.iter().map(String::as_str));
+    git_lines(root, &args).is_some_and(|lines| !lines.is_empty())
+}
+
+/// Register untracked Wikifier state paths in `.git/info/exclude` for a git work tree,
+/// leaving `.gitignore` untouched and `git status` clean in both layouts.
+/// If a marked block is already present and new untracked state files appear (e.g. on
+/// upgrade or after `update-maps`), missing entries are appended inside the block.
 pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
     let inside = git_lines(root, &["rev-parse", "--is-inside-work-tree"]);
     if inside
@@ -336,19 +351,12 @@ pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
     {
         return Json::String("not_a_git_repo".into());
     }
-    let is_contained = contained(root);
-    let (path, display_file) = if is_contained {
-        let Some(exclude) = git_info_exclude_path(root) else {
-            return Json::String("not_a_git_repo".into());
-        };
-        (exclude, ".git/info/exclude")
-    } else {
-        (root.join(".gitignore"), ".gitignore")
+    let Some(path) = git_info_exclude_path(root) else {
+        return Json::String("not_a_git_repo".into());
     };
+    let display_file = ".git/info/exclude";
     let existing = fs::read_to_string(&path).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == GITIGNORE_BEGIN) {
-        return Json::String("block_present".into());
-    }
+    let has_block = existing.lines().any(|l| l.trim() == GITIGNORE_BEGIN);
     let candidates = gitignore_candidates(root, dashboard);
     let bare: Vec<String> = candidates
         .iter()
@@ -374,28 +382,45 @@ pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
         .map(|(c, _)| c)
         .collect();
     if wanted.is_empty() {
-        return Json::String("already_ignored".into());
+        return Json::String(
+            if has_block {
+                "block_present"
+            } else {
+                "already_ignored"
+            }
+            .into(),
+        );
     }
     if let Some(parent) = path.parent() {
         if fs::create_dir_all(parent).is_err() {
             return Json::String("write_failed".into());
         }
     }
-    let mut text = existing.clone();
-    if !text.is_empty() && !text.ends_with('\n') {
+    let text = if has_block && existing.contains(GITIGNORE_END) {
+        let mut insert = String::new();
+        for line in &wanted {
+            insert.push_str(line);
+            insert.push('\n');
+        }
+        existing.replacen(GITIGNORE_END, &format!("{insert}{GITIGNORE_END}"), 1)
+    } else {
+        let mut text = existing.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(GITIGNORE_BEGIN);
         text.push('\n');
-    }
-    if !text.is_empty() {
+        for line in &wanted {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(GITIGNORE_END);
         text.push('\n');
-    }
-    text.push_str(GITIGNORE_BEGIN);
-    text.push('\n');
-    for line in &wanted {
-        text.push_str(line);
-        text.push('\n');
-    }
-    text.push_str(GITIGNORE_END);
-    text.push('\n');
+        text
+    };
     if fs::write(&path, text).is_err() {
         return Json::String("write_failed".into());
     }

@@ -44,16 +44,28 @@ pub fn local_stamp() -> String {
 #[cfg(windows)]
 pub fn local_stamp() -> String {
     // Windows is out of the ship promise. UTC is a visible fallback, not a TZif reader.
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_unix(secs)
+    format_unix(now_secs(), ' ', false)
 }
 
-#[cfg(windows)]
-fn format_unix(secs: u64) -> String {
+fn now_secs() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Current UTC wall time as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn utc_iso() -> String {
+    format_utc_iso(now_secs())
+}
+
+/// Format Unix epoch seconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_iso(secs: u64) -> String {
+    format_unix(secs, 'T', true)
+}
+
+fn format_unix(secs: u64, sep: char, suffix_z: bool) -> String {
     let days = secs / 86400;
     let tod = secs % 86400;
     let mut y = 1970i32;
@@ -85,8 +97,9 @@ fn format_unix(secs: u64) -> String {
         rem -= mdays[m];
         m += 1;
     }
+    let z = if suffix_z { "Z" } else { "" };
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        "{:04}-{:02}-{:02}{sep}{:02}:{:02}:{:02}{z}",
         y,
         m + 1,
         rem + 1,
@@ -96,7 +109,6 @@ fn format_unix(secs: u64) -> String {
     )
 }
 
-#[cfg(windows)]
 fn is_leap(y: i32) -> bool {
     y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
 }

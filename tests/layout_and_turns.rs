@@ -204,13 +204,14 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
     if !has_git() {
         return;
     }
-    // Contained: durability split — `.gitignore` is untouched and ONLY rebuildable
-    // `/.wikifier/staging/` is registered in `.git/info/exclude`, leaving durable
-    // `.wikifier/journal/`, `file_health.json`, `map_paths.txt`, etc. Git-trackable.
+    // Contained: `.gitignore` is untouched and `/.wikifier/` is registered in
+    // `.git/info/exclude`, so `init` leaves `git status` clean.
     let root = scratch("gi-contained");
     git(&root, &["init", "-q"]);
     write(&root, ".gitignore", "*.pyc\n");
     write(&root, "src/a.py", "x = 1\n");
+    git(&root, &["add", ".gitignore", "src/a.py"]);
+    git(&root, &["commit", "-q", "-m", "start"]);
     let value = init(&root, &[]);
     assert!(success(&value), "{value}");
     let ignore = fs::read_to_string(root.join(".gitignore")).unwrap();
@@ -220,8 +221,7 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
     );
     let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
     assert!(exclude.contains("# >>> wikifier state"), "{exclude}");
-    assert!(exclude.contains("\n/.wikifier/staging/\n"), "{exclude}");
-    assert!(!exclude.contains("\n/.wikifier/\n"), "{exclude}");
+    assert!(exclude.contains("\n/.wikifier/\n"), "{exclude}");
     assert_eq!(
         value
             .get("gitignore")
@@ -232,12 +232,8 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
     );
     let status = git(&root, &["status", "--porcelain", "--untracked-files=all"]);
     assert!(
-        !status.contains(".wikifier/staging"),
-        "staging must be excluded: {status}"
-    );
-    assert!(
-        status.contains(".wikifier/map_paths.txt") && status.contains(".wikifier/file_health.md"),
-        "durable .wikifier/ state must stay Git-trackable: {status}"
+        status.trim().is_empty(),
+        "contained init must leave git status clean: {status}"
     );
     // Re-running init leaves the exclude block alone.
     let again = init(&root, &[]);
@@ -251,13 +247,15 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
     );
     let _ = fs::remove_dir_all(&root);
 
-    // Root layout: only the files git neither tracks nor ignores yet.
+    // Root layout: only the files git neither tracks nor ignores yet, written to
+    // `.git/info/exclude` so `.gitignore` stays untouched and `git status` stays clean.
     let root = scratch("gi-root");
     git(&root, &["init", "-q"]);
     write(&root, "src/a.py", "x = 1\n");
     write(&root, "map_paths.txt", "src/\n");
     write(&root, ".gitignore", "/library.md\n");
-    git(&root, &["add", "map_paths.txt", "src/a.py"]);
+    git(&root, &["add", "map_paths.txt", "src/a.py", ".gitignore"]);
+    git(&root, &["commit", "-q", "-m", "start"]);
     let value = init(&root, &[]);
     assert!(success(&value), "{value}");
     let added = value
@@ -265,6 +263,7 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
         .map(|g| strings(g, "added"))
         .unwrap_or_default();
     assert!(added.contains(&"/file_health.md".to_string()), "{value}");
+    assert!(added.contains(&"/file_health.json".to_string()), "{value}");
     assert!(added.contains(&"/journal/".to_string()), "{value}");
     assert!(
         added.contains(&"/.wikifier_staging/".to_string()),
@@ -278,15 +277,16 @@ fn init_adds_one_marked_gitignore_block_for_untracked_state() {
         !added.contains(&"/library.md".to_string()),
         "already ignored: {value}"
     );
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).unwrap(),
+        "/library.md\n",
+        "root init must not modify .gitignore"
+    );
     let status = git(&root, &["status", "--porcelain", "--untracked-files=all"]);
-    for name in [
-        "file_health.md",
-        "pending_updates.md",
-        "index.html",
-        ".wikifier",
-    ] {
-        assert!(!status.contains(name), "{name} still untracked: {status}");
-    }
+    assert!(
+        status.trim().is_empty(),
+        "root init must leave git status clean: {status}"
+    );
     let _ = fs::remove_dir_all(&root);
 
     // Opt out, and outside git.

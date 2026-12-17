@@ -252,12 +252,10 @@ fn ready_calls_a_map_behind_a_commit_ready_and_says_the_next_lookup_refreshes_it
 fn a_commit_that_changed_no_file_in_the_scope_is_not_behind() {
     let root = mapped_repo("docs-only");
     write(&root, "README.md", "hello\n");
+    commit(&root, "docs only");
+    // Untracked source folders stay outside the scope and are reported.
     write(&root, "tools/x.rs", "pub fn x() {}\n");
     write(&root, "tests/t.rs", "fn t() {}\n");
-    commit(
-        &root,
-        "docs, a folder outside the scope, tests outside the scope",
-    );
     let state = ready(&root);
     let summary = text(&state, "summary");
     assert!(!summary.contains("behind"), "{summary}");
@@ -369,7 +367,8 @@ fn a_project_that_is_not_a_git_checkout_is_never_behind() {
 #[test]
 fn the_summary_names_whole_folders_and_keeps_the_clauses_that_matter() {
     let root = mapped_repo("long-summary");
-    // Many source folders outside the scope, with long names.
+    commit_new_importer(&root);
+    // Many untracked source folders outside the scope, with long names.
     for i in 0..12 {
         write(
             &root,
@@ -377,8 +376,6 @@ fn the_summary_names_whole_folders_and_keeps_the_clauses_that_matter() {
             "pub fn c() {}\n",
         );
     }
-    commit(&root, "folders outside the scope");
-    commit_new_importer(&root);
     let state = ready(&root);
     let summary = text(&state, "summary");
     assert!(summary.len() <= 158, "{} chars: {summary}", summary.len());

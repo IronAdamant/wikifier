@@ -216,6 +216,11 @@ fn extra_props(name: &str) -> Vec<(&'static str, Json)> {
             ("analysis", boolean("Include severity and reverse-dependency ranking. Default true.")),
             ("full", boolean("Every cycle, every file in each cycle, and the whole reverse-dependency ranking.")),
         ]),
+        "hot_files" => props.extend([
+            ("base", string_prop("Base branch to compare live branches against. Defaults to main, master, or HEAD.")),
+            ("min_branches", integer("Minimum number of live branches changing a file to include it. Default 2.")),
+            ("limit", integer("Maximum hot files to list. Default 20; 0 lists all.")),
+        ]),
         "health" => props.extend([
             ("limit", integer("Entries to return, most actionable first. Default 10; 0 returns every entry, the same as full. entries_total gives the full count.")),
             ("summary", boolean("Return only the green, yellow, and red counts.")),
@@ -402,6 +407,11 @@ fn tool_spec(
             &["project_root"],
             &[],
         ),
+        "hot_files" => (
+            "Files changed across multiple live git branches since the base branch, ranked by branch count and change-journal hits. Call at lane start to spot shared registry files that conflict at merge.",
+            &["project_root"],
+            &[],
+        ),
         "get_resolution_diagnostics" => (
             "Return resolution diagnostics: reason counts plus the first 20 notes and low-confidence edges (full for all).",
             &["project_root"],
@@ -549,6 +559,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "get_dependencies",
     "get_dependents",
     "get_cycles",
+    "hot_files",
     "list_paths",
     "why_file",
     "search_journal",
@@ -711,7 +722,7 @@ fn call_tool(msg: &Json) -> Json {
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
-    let args = params.and_then(|p| p.get("arguments")).cloned();
+    let args = file_alias(&name, params.and_then(|p| p.get("arguments")).cloned());
     if !active().allows(&name) {
         let refusal = Json::obj(vec![
             ("success", Json::Bool(false)),
@@ -723,7 +734,7 @@ fn call_tool(msg: &Json) -> Json {
     if let Some(err) = missing_required(&name, args.as_ref()) {
         return tool_result(err, false, &name);
     }
-    let (root, root_source) = resolve_root(args.as_ref());
+    let (mut root, mut root_source) = resolve_root(args.as_ref());
     let mut flags = BTreeMap::new();
     let mut positional = Vec::new();
     if let Some(file) = args
@@ -731,7 +742,31 @@ fn call_tool(msg: &Json) -> Json {
         .and_then(|a| a.get("file"))
         .and_then(|f| f.as_str())
     {
-        positional.push(file.to_string());
+        // From a folder of projects, a file path that starts with a project's folder names
+        // the project: answer for it instead of refusing the folder. If `file` is an absolute
+        // path into another git checkout (and `project_root` was not explicitly given), target
+        // that checkout so the first call works with no `project_root`.
+        let explicit_root = args
+            .as_ref()
+            .and_then(|a| a.get("project_root"))
+            .and_then(|r| r.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        match crate::scope::child_project_for(&root, file) {
+            Some((child, rel)) => {
+                root = child;
+                root_source = "the project folder the file path starts with";
+                positional.push(rel);
+            }
+            None if !explicit_root => match crate::scope::project_for_absolute(&root, file) {
+                Some((proj, rel)) => {
+                    root = proj;
+                    root_source = "the git repository containing the file path";
+                    positional.push(rel);
+                }
+                None => positional.push(file.to_string()),
+            },
+            None => positional.push(file.to_string()),
+        }
     }
     if let Some(reason) = args
         .as_ref()
@@ -755,6 +790,15 @@ fn call_tool(msg: &Json) -> Json {
     copy_str(&args, &mut flags, "detail");
     copy_str(&args, &mut flags, "format");
     copy_str(&args, &mut flags, "prefix");
+    copy_str(&args, &mut flags, "base");
+    if let Some(min_b) = args
+        .as_ref()
+        .and_then(|a| a.get("min_branches").or_else(|| a.get("min-branches")))
+    {
+        if let Some(text) = json_text(min_b) {
+            flags.insert("min-branches".into(), text);
+        }
+    }
     if let Some(depth) = args.as_ref().and_then(|a| a.get("depth")) {
         if let Some(text) = json_text(depth) {
             flags.insert("depth".into(), text);
@@ -975,6 +1019,35 @@ fn with_active_groups(mut value: Json) -> Json {
     }
     value.insert("groups", Json::String(groups_state().instructions()));
     value
+}
+
+/// Other spellings of `file` that agents send (`path` is what most tools call it): read as
+/// `file` when `file` itself is absent, so the first call answers instead of failing on a
+/// name. `file` wins when both are given.
+const FILE_ALIASES: &[&str] = &["path", "file_path", "filepath", "filename"];
+
+fn file_alias(name: &str, args: Option<Json>) -> Option<Json> {
+    let mut args = args?;
+    let takes_file = MCP_TOOLS.contains(&name)
+        && tool_schema(name)
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("file"))
+            .is_some();
+    if !takes_file {
+        return Some(args);
+    }
+    let has_file = matches!(args.get("file"), Some(Json::String(t)) if !t.trim().is_empty());
+    if !has_file {
+        let alias = FILE_ALIASES.iter().find_map(|key| match args.get(key) {
+            Some(Json::String(t)) if !t.trim().is_empty() => Some(t.clone()),
+            _ => None,
+        });
+        if let Some(value) = alias {
+            args.insert("file", Json::String(value));
+        }
+    }
+    Some(args)
 }
 
 /// A required argument the client left out fails the call and names the accepted fields,

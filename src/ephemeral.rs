@@ -69,10 +69,11 @@ fn empty_map(root: &Path, scope: &Scope) -> Json {
 fn collect_scoped(root: &Path) -> Result<(Scope, Vec<std::path::PathBuf>), Json> {
     let scope = scope::detect(root);
     if scope.container {
-        return Err(map_unavailable(
-            root,
-            "container root refused; target one child project",
-        ));
+        return Err(Json::obj(vec![
+            ("success", Json::Bool(false)),
+            ("error", Json::String(scope::container_note(root, &scope))),
+            ("error_type", Json::String("NotOneProject".into())),
+        ]));
     }
     if !scope.missing_dirs.is_empty() {
         return Err(map_unavailable(
@@ -121,6 +122,10 @@ impl EphemeralMap {
 
     pub(crate) fn contains(&self, rel: &str) -> bool {
         self.paths.binary_search_by(|p| p.as_str().cmp(rel)).is_ok()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.paths.len()
     }
 
     pub(crate) fn dependents(&self, rel: &str) -> Vec<String> {

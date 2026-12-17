@@ -121,7 +121,7 @@ fn mcp_names_the_argument_an_agent_left_out() {
     let guessed = mcp_call(
         &root,
         "prepare_edit",
-        vec![("file_path", Json::String("src/a.py".into()))],
+        vec![("target", Json::String("src/a.py".into()))],
     );
     assert_eq!(
         field(&guessed, "error_type"),
@@ -130,7 +130,17 @@ fn mcp_names_the_argument_an_agent_left_out() {
     );
     let text = field(&guessed, "error");
     assert!(text.contains("needs file"), "{text}");
-    assert!(text.contains("Received: file_path, project_root"), "{text}");
+    assert!(text.contains("Received: project_root, target"), "{text}");
+    let aliased = mcp_call(
+        &root,
+        "prepare_edit",
+        vec![("file_path", Json::String("src/a.py".into()))],
+    );
+    assert_eq!(
+        aliased.get("success").and_then(|v| v.as_bool()),
+        Some(true),
+        "file_path alias should succeed: {aliased}"
+    );
 
     let no_reason = mcp_call(
         &root,

@@ -23,6 +23,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "get_dependents",
             "get_file_wiki",
             "list_paths",
+            "hot_files",
             "suggest_next_actions",
             "update_maps",
         ],

@@ -378,31 +378,6 @@ fn wiki_check_covers_js_exports_removed_symbols_and_an_unchanged_wiki() {
 }
 
 #[test]
-fn legacy_json_cache_is_readable_before_a_remap() {
-    let root = scratch("legacy");
-    fs::create_dir_all(root.join(".wikifier_staging")).unwrap();
-    fs::write(root.join("src/a.py"), "x = 1\n").unwrap();
-    fs::write(
-        root.join(".wikifier_staging/import_cache.json"),
-        r#"{"src/a.py":{"resolved_pairs":[{"resolved":"src/b.py"}]},"src/b.py":{"resolved_pairs":[]}}"#,
-    ).unwrap();
-    let deps = load_dependencies(&root, "src/a.py");
-    assert_eq!(
-        deps.get("success").and_then(|s| s.as_bool()),
-        Some(true),
-        "{deps}"
-    );
-    let internal = deps.get("internal").and_then(|v| v.as_array()).unwrap();
-    assert!(
-        internal
-            .iter()
-            .any(|e| e.get("path").and_then(|p| p.as_str()) == Some("src/b.py")),
-        "{deps}"
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn init_keeps_existing_path_lists_and_copies_the_dashboard() {
     let root = scratch("init");
     fs::write(root.join("map_paths.txt"), "pkg\n").unwrap();

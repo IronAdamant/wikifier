@@ -1,8 +1,13 @@
 //! Map scope. A missing configured directory is an error scope, not a full-tree walk.
 //! Three or more child projects make the root a container: do not walk it.
+//! The scope is `map_paths.txt` plus every top-level folder holding a source file git tracks
+//! ([`tracked_source_dirs`]); `exclude_patterns.txt` is how a folder is kept out.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const SOURCE_EXTS: &[&str] = &[
     ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".rs", ".go", ".c", ".h",
@@ -42,8 +47,89 @@ pub struct Scope {
     pub ok: bool,
     /// Top-level folders that hold source files but sit outside the scope, with a count of
     /// their source files (capped). `map_paths.txt` is written once at `init`; a folder added
-    /// later (`tools/` on Specula) is silently left out unless this list says so.
+    /// later and not tracked by git is left out unless this list says so.
     pub uncovered: Vec<(String, usize)>,
+    /// Top-level folders in `prefixes` that come from git, not from `map_paths.txt`: every
+    /// folder holding a source file git tracks is mapped, so a folder added after `init`
+    /// (whose list was written once) is not left out. `exclude_patterns.txt` keeps one out.
+    pub from_git: Vec<String>,
+}
+
+/// Top-level folders that hold a source file git tracks under `root`, outside the default
+/// excludes and `exclude_patterns.txt` (any part of the path), dot folders skipped. Empty
+/// when `root` is not in a git checkout. Read from `.git/index` without running git when
+/// `root` is the checkout's top; otherwise one `git ls-files`. Kept per root until the index
+/// changes, so a reader pays for it once.
+pub fn tracked_source_dirs(root: &Path) -> Vec<String> {
+    type Seen = HashMap<PathBuf, (Option<((u32, u32), u64)>, Instant, Vec<String>)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let stamp = crate::git_index::GitIndex::stamp(root);
+    let now = Instant::now();
+    if let Ok(guard) = SEEN.lock() {
+        if let Some((was, at, dirs)) = guard.as_ref().and_then(|m| m.get(root)) {
+            // An index stamp is exact; without one (git run in a subfolder) hold 2 seconds.
+            let fresh = match (was, &stamp) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => now.duration_since(*at) < Duration::from_secs(2),
+                _ => false,
+            };
+            if fresh {
+                return dirs.clone();
+            }
+        }
+    }
+    let paths: Vec<String> = match crate::git_index::GitIndex::read(root) {
+        Some(index) => index.paths().map(str::to_string).collect(),
+        None => ls_files(root),
+    };
+    let (ex_names, ex_globs) = excludes(root);
+    let excluded = |part: &str| {
+        ex_names.iter().any(|n| n == part) || ex_globs.iter().any(|g| fnmatch(g, part))
+    };
+    let mut dirs: Vec<String> = Vec::new();
+    for rel in &paths {
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.len() < 2 || parts[0].starts_with('.') || !is_source(Path::new(rel)) {
+            continue;
+        }
+        if parts.iter().any(|p| excluded(p)) || dirs.iter().any(|d| d == parts[0]) {
+            continue;
+        }
+        // A folder that git tracks but that is gone from disk (a sparse checkout) is skipped,
+        // so it never turns into a missing-scope error.
+        if root.join(parts[0]).is_dir() {
+            dirs.push(parts[0].to_string());
+        }
+    }
+    dirs.sort();
+    if let Ok(mut guard) = SEEN.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(root.to_path_buf(), (stamp, now, dirs.clone()));
+    }
+    dirs
+}
+
+/// `git ls-files` under `root`, relative to it. Empty when git is missing or `root` is not
+/// inside a checkout.
+fn ls_files(root: &Path) -> Vec<String> {
+    let out = std::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Most source files counted per uncovered folder; the count reads "N+" past it.
@@ -83,7 +169,21 @@ fn detect_with(root: &Path, count_uncovered: bool) -> Scope {
         warnings
             .push("monitored_paths is bare '.' or missing. Prefer lean package roots.".to_string());
     }
-    let (prefixes, missing, full_tree) = resolve_prefixes(root, &map_paths, &monitored);
+    let (mut prefixes, missing, full_tree) = resolve_prefixes(root, &map_paths, &monitored);
+    let mut from_git = Vec::new();
+    if !container && !full_tree {
+        for dir in tracked_source_dirs(root) {
+            let covered = prefixes
+                .iter()
+                .any(|p| p == &dir || dir.starts_with(&format!("{p}/")));
+            if !covered {
+                // A configured prefix inside the folder is now walked as part of it.
+                prefixes.retain(|p| !p.starts_with(&format!("{dir}/")));
+                prefixes.push(dir.clone());
+                from_git.push(dir);
+            }
+        }
+    }
     if !missing.is_empty() {
         warnings.push(format!(
             "configured directory scope is missing: {}. Not walking the project root.",
@@ -98,6 +198,7 @@ fn detect_with(root: &Path, count_uncovered: bool) -> Scope {
     };
     Scope {
         uncovered,
+        from_git,
         prefixes,
         full_tree: full_tree && missing.is_empty() && !container,
         missing_dirs: missing,
@@ -177,6 +278,79 @@ pub fn add_uncovered(root: &Path, scope: &Scope) -> Result<Vec<String>, String> 
     Ok(dirs)
 }
 
+fn is_child_project(path: &Path) -> bool {
+    path.join(".git").exists()
+        || path.join("file_health.json").exists()
+        || path.join(".wikifier_staging").is_dir()
+        || path.join(crate::layout::LAYOUT_FILE).is_file()
+}
+
+/// For a root that holds several projects (a container): the child project that `file`
+/// (relative to the root, or absolute) sits in, and `file` relative to that project. `None`
+/// when the root is one project, or the path names no child project. A call that names
+/// `a/src/lib.rs` from a folder of projects answers for project `a`, with no setup step.
+pub fn child_project_for(root: &Path, file: &str) -> Option<(PathBuf, String)> {
+    if file.trim().is_empty() || child_projects(root).0 < 3 {
+        return None;
+    }
+    let rel = rel_arg(root, file);
+    if Path::new(&rel).is_absolute() {
+        return None;
+    }
+    let (head, rest) = rel.split_once('/')?;
+    let child = root.join(head);
+    if rest.is_empty() || head.starts_with('.') || !child.is_dir() || !is_child_project(&child) {
+        return None;
+    }
+    Some((child, rest.to_string()))
+}
+
+/// For an absolute `file` path that sits outside `root`, walk up its parents to find the
+/// enclosing git checkout (or worktree) and return `(enclosing_root, project_relative_file)`.
+/// `None` when `file` is not absolute, does not exist on disk, or is already under `root`.
+pub fn project_for_absolute(root: &Path, file: &str) -> Option<(PathBuf, String)> {
+    let path = Path::new(file);
+    if !path.is_absolute() || !path.exists() {
+        return None;
+    }
+    if path.strip_prefix(root).is_ok() {
+        return None;
+    }
+    let real = path.canonicalize().ok()?;
+    if let Ok(real_root) = root.canonicalize() {
+        if real.strip_prefix(&real_root).is_ok() {
+            return None;
+        }
+    }
+    let mut cur = path.parent()?;
+    loop {
+        if cur.join(".git").exists() {
+            let rel = rel_arg(cur, file);
+            if !Path::new(&rel).is_absolute() && !rel.is_empty() {
+                return Some((cur.to_path_buf(), rel));
+            }
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// The answer for a folder of projects: what it is, and the exact call that works.
+pub fn container_note(root: &Path, scope: &Scope) -> String {
+    let first = scope
+        .child_sample
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "project".to_string());
+    format!(
+        "{} is a folder of {} projects ({}), not one project. Name the project: start the file path with its folder (\"file\": \"{first}/src/main.rs\"), or pass \"project_root\": \"{}\".",
+        root.display(),
+        scope.child_count,
+        scope.child_sample.join(", "),
+        root.join(&first).display().to_string().replace('\\', "/"),
+    )
+}
+
 fn child_projects(root: &Path) -> (usize, Vec<String>) {
     let mut n = 0;
     let mut sample = Vec::new();
@@ -194,11 +368,7 @@ fn child_projects(root: &Path) -> (usize, Vec<String>) {
         if !path.is_dir() {
             continue;
         }
-        if path.join(".git").exists()
-            || path.join("file_health.json").exists()
-            || path.join(".wikifier_staging").is_dir()
-            || path.join(crate::layout::LAYOUT_FILE).is_file()
-        {
+        if is_child_project(&path) {
             n += 1;
             if sample.len() < 8 {
                 sample.push(name.into_owned());
