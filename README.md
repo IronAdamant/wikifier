@@ -61,10 +61,10 @@ Check `SHA256SUMS`, unpack, and place `wikifier` (`wikifier.exe` on Windows) on 
 
 ```bash
 # Linux x86_64, 5.10.0
-curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.10.0/SHA256SUMS
-curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.10.0/wikifier-5.10.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.11.0/SHA256SUMS
+curl -fsSL -O https://github.com/IronAdamant/wikifier/releases/download/v5.11.0/wikifier-5.11.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf wikifier-5.10.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf wikifier-5.11.0-x86_64-unknown-linux-gnu.tar.gz
 ./wikifier --version
 ```
 

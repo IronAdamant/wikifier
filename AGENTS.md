@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Single-file entry point for any AI coding agent working **in** this repository or **using** Wikifier on another project. The day-to-day operational contract is [`skills/run.md`](skills/run.md) (Agent Protocol v0.7, package 5.10.0) and canonical status terms live in [`GLOSSARY.md`](GLOSSARY.md). Read `skills/run.md` before substantive work.
+Single-file entry point for any AI coding agent working **in** this repository or **using** Wikifier on another project. The day-to-day operational contract is [`skills/run.md`](skills/run.md) (Agent Protocol v0.7, package 5.11.0) and canonical status terms live in [`GLOSSARY.md`](GLOSSARY.md). Read `skills/run.md` before substantive work.
 
 ## Purpose & single-owner role in the IronAdamant suite
 
@@ -38,7 +38,7 @@ Pipeline: **scan → parse → resolve → cache → health → artifacts**. `sr
 3. **Clean git tree (`src/layout.rs`):** `init` and refreshes register untracked Wikifier state in `.git/info/exclude` without modifying `.gitignore`, so `git status` stays clean. Read-only lookups never overwrite git-tracked documents.
 4. **Lock-free read-only `git` spawns (`#144`):** Every read-only `git` invocation in `src/` MUST pass `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`.
 5. **Doc & version parity (`tests/cli_surface.rs`, `tests/tool_groups.rs`):**
-   - `Cargo.toml`, `Cargo.lock`, `npm/*/package.json`, `skills/run.md`, `AGENTS.md` (`package 5.10.0)`), `CLAUDE.md`, `README.md` (`releases/download/v5.10.0/`), and `CHANGELOG.md` MUST agree on the exact crate version.
+   - `Cargo.toml`, `Cargo.lock`, `npm/*/package.json`, `skills/run.md`, `AGENTS.md` (`package 5.11.0)`), `CLAUDE.md`, `README.md` (`releases/download/v5.10.0/`), and `CHANGELOG.md` MUST agree on the exact crate version.
    - `GLOSSARY.md` MUST retain all canonical status, readiness, layout, hygiene, and entropy terms checked by `tests/section2_evolution.rs`.
    - This repository dogfoods all 31 MCP tools: **do NOT add a top-level ```` ```agent-tools ```` block to this file** (`tests/tool_groups.rs` asserts `AgentTools::parse` returns `found == false` while containing the text example `wikifier: disable map, cycles, status`).
 6. **Generated artifacts & parser contract:**
