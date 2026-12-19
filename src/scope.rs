@@ -491,22 +491,55 @@ pub fn rel_of(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Some(real);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        if let Ok(real_parent) = parent.canonicalize() {
+            let mut out = real_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        cur = parent;
+    }
+    None
+}
+
 /// A caller's file argument as the map and health key: project-relative and `/`-separated.
 /// Accepts `./src/a.rs`, `src\a.rs`, and an absolute path under `root`, so a Windows agent
 /// does not get an empty lookup or a second health row for the same file.
 pub fn rel_arg(root: &Path, file: &str) -> String {
+    let slashed = file.replace('\\', "/");
     let path = Path::new(file);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let mut r = slashed.as_str();
+        while let Some(rest) = r.strip_prefix("./") {
+            r = rest;
+        }
+        root.join(r)
+    };
+    if let (Some(real_root), Some(real_path)) = (
+        canonicalize_best_effort(root),
+        canonicalize_best_effort(&candidate),
+    ) {
+        if let Ok(rel) = real_path.strip_prefix(&real_root) {
+            return rel_of(Path::new(""), rel);
+        }
+    }
     if path.is_absolute() {
         if let Ok(rel) = path.strip_prefix(root) {
             return rel_of(Path::new(""), rel);
         }
-        if let (Ok(real_root), Ok(real_path)) = (root.canonicalize(), path.canonicalize()) {
-            if let Ok(rel) = real_path.strip_prefix(&real_root) {
-                return rel_of(Path::new(""), rel);
-            }
-        }
     }
-    let slashed = file.replace('\\', "/");
     let mut rel = slashed.as_str();
     while let Some(rest) = rel.strip_prefix("./") {
         rel = rest;
@@ -526,4 +559,51 @@ pub fn in_scope(scope: &Scope, rel: &str) -> bool {
             .iter()
             .any(|p| rel == p || rel.starts_with(&format!("{p}/")))
         || scope.tracked_root_files.iter().any(|f| f == rel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rel_arg_resolves_deleted_or_new_file_through_symlinked_root() {
+        let base =
+            std::env::temp_dir().join(format!("wikifier-rel-arg-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_root = base.join("real");
+        fs::create_dir_all(real_root.join("src")).unwrap();
+        let link_root = base.join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let canonical_root = real_root.canonicalize().unwrap();
+        let deleted = link_root.join("src/deleted.rs");
+        assert_eq!(
+            rel_arg(&canonical_root, deleted.to_str().unwrap()),
+            "src/deleted.rs"
+        );
+        let nested_new = link_root.join("src/new_dir/file.rs");
+        assert_eq!(
+            rel_arg(&canonical_root, nested_new.to_str().unwrap()),
+            "src/new_dir/file.rs"
+        );
+        // On case-insensitive filesystems (e.g. macOS APFS), case-variant lookups resolve to
+        // on-disk canonical casing.
+        let mixed = real_root.join("src/MyModule.rs");
+        fs::write(&mixed, "pub fn x() {}\n").unwrap();
+        if real_root.join("src/mymodule.rs").exists() {
+            assert_eq!(
+                rel_arg(&canonical_root, "src/mymodule.rs"),
+                "src/MyModule.rs"
+            );
+            assert_eq!(
+                rel_arg(
+                    &real_root,
+                    link_root.join("src/mymodule.rs").to_str().unwrap()
+                ),
+                "src/MyModule.rs"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }
