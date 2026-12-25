@@ -184,9 +184,6 @@ pub fn is_windows_device_path(raw: &str) -> bool {
             return true;
         }
     }
-    if !(cfg!(windows) || is_windows_style_str(raw)) {
-        return false;
-    }
     let stripped = strip_verbatim_prefix_str(raw);
     split_path_prefix(&stripped)
         .2
@@ -285,7 +282,21 @@ fn is_filesystem_root_norm(norm: &str) -> bool {
             .is_some_and(|a| a.split('/').filter(|s| !s.is_empty()).count() <= 2)
 }
 
+fn strip_macos_data_volume(norm: &str) -> &str {
+    const PFX: &str = "/system/volumes/data";
+    if norm.len() > PFX.len()
+        && norm.is_char_boundary(PFX.len())
+        && norm[..PFX.len()].eq_ignore_ascii_case(PFX)
+        && norm.as_bytes()[PFX.len()] == b'/'
+    {
+        &norm[PFX.len()..]
+    } else {
+        norm
+    }
+}
+
 fn matches_structural_home(norm: &str) -> bool {
+    let norm = strip_macos_data_volume(norm);
     if norm == "/root" {
         return true;
     }
@@ -384,7 +395,7 @@ pub fn is_os_system_root(path: &Path) -> bool {
             && is_drive_prefix(b)
             && b[2] == b'/'
             && matches_windows_sysroot(n, &format!("{}/windows", &n[..2]));
-        let lo = n.to_ascii_lowercase();
+        let lo = strip_macos_data_volume(n).to_ascii_lowercase();
         win || UNIX_SYS_ROOTS
             .iter()
             .any(|r| lo == *r || lo.strip_prefix(r).is_some_and(|s| s.starts_with('/')))
@@ -555,5 +566,15 @@ mod tests {
             Some(Path::new(r"C:\Windows"))
         ));
         assert!(is_windows_drive_relative("C:foo") && is_os_system_root(Path::new(r"C:\Windows")));
+        assert!(is_windows_device_path("CONIN$"));
+        assert!(!is_os_system_root(Path::new(
+            "/System/Volumes/Data/home/bob"
+        )));
+        assert!(is_home_dir_with_env(
+            Path::new("/System/Volumes/Data/home/bob"),
+            &[]
+        ));
+        assert!(is_os_system_root(Path::new("/System/Volumes/Data")));
+        assert!(is_os_system_root(Path::new("/System/Volumes/Data/etc")));
     }
 }

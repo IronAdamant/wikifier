@@ -293,6 +293,17 @@ pub struct ResolvedRoot {
     pub ascended_to_git_root: bool,
 }
 
+fn is_any_os_absolute(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    let b = raw.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+}
+
 /// Validates `candidate` and resolves the nearest enclosing git repository root when one
 /// exists, while hard-refusing `$HOME` and filesystem roots unless `allow_home_root == true`.
 pub fn resolve_project_root(
@@ -304,7 +315,7 @@ pub fn resolve_project_root(
     let sanitized = validate_root_path(candidate, allow_home_root)?;
     let resolved = match fs::canonicalize(&sanitized) {
         Ok(canon) => strip_verbatim_prefix(&canon),
-        Err(_) if sanitized.is_absolute() => sanitized.clone(),
+        Err(_) if is_any_os_absolute(&sanitized) => sanitized.clone(),
         Err(_) => env::current_dir()
             .map(|cwd| strip_verbatim_prefix(&cwd.join(&sanitized)))
             .unwrap_or_else(|_| sanitized.clone()),
