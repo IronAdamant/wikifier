@@ -5263,7 +5263,8 @@ pub(crate) fn dispatch_main(
             let file_filter = flags
                 .get("file")
                 .map(|s| s.as_str())
-                .filter(|s| !s.is_empty() && *s != "true");
+                .filter(|s| !s.is_empty() && *s != "true")
+                .map(|s| scope::rel_arg(root, s));
             let all_journal = match artifacts::read_journal_checked(root, None) {
                 Ok(j) => j,
                 Err(msg) => return fail("PathTraversalError", msg),
@@ -5272,7 +5273,7 @@ pub(crate) fn dispatch_main(
                 .into_iter()
                 .filter(|e| {
                     let text_ok = q.is_empty() || e.reason.contains(&q) || e.file.contains(&q);
-                    let file_ok = file_filter.map(|f| e.file == f).unwrap_or(true);
+                    let file_ok = file_filter.as_deref().map(|f| e.file == f).unwrap_or(true);
                     text_ok && file_ok
                 })
                 .collect::<Vec<_>>();
