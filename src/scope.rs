@@ -3,8 +3,12 @@
 //! The scope is `map_paths.txt` plus every top-level folder holding a source file git tracks
 //! ([`tracked_source_dirs`]); `exclude_patterns.txt` is how a folder is kept out.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Hard recursion bound for directory walking (defense-in-depth alongside visited-dir tracking).
+const MAX_WALK_DEPTH: usize = 64;
 
 pub use crate::scope_git::{
     add_uncovered, child_project_for, container_note, default_map_roots, project_for_absolute,
@@ -20,6 +24,7 @@ pub const SOURCE_EXTS: &[&str] = &[
 pub(crate) const DEFAULT_EXCLUDES: &[&str] = &[
     "node_modules",
     ".git",
+    ".sigillum",
     "dist",
     "build",
     ".next",
@@ -274,6 +279,12 @@ pub fn excludes(root: &Path) -> (Vec<String>, Vec<String>) {
 /// True when `rel` (slash-separated path relative to project root) matches any exclude
 /// name or glob, either as a single path component or as a subpath prefix (`services/api`).
 pub(crate) fn is_excluded(rel: &str, ex_names: &[String], ex_globs: &[String]) -> bool {
+    if rel
+        .split('/')
+        .any(crate::root_guard::is_forbidden_repo_segment)
+    {
+        return true;
+    }
     for pat in ex_names {
         if pat.contains('/') {
             if rel == pat || rel.starts_with(&format!("{pat}/")) {
@@ -302,30 +313,8 @@ pub fn is_source(path: &Path) -> bool {
 }
 
 pub fn collect(root: &Path, scope: &Scope) -> Result<Vec<PathBuf>, String> {
-    if scope.container {
-        return Err("container root is not a project".into());
-    }
-    if !scope.missing_dirs.is_empty() {
-        return Err(format!("missing scope: {}", scope.missing_dirs.join(", ")));
-    }
-    let (ex_names, ex_globs) = excludes(root);
     let mut out = Vec::new();
-    if scope.full_tree {
-        walk(root, root, "", &ex_names, &ex_globs, &mut out);
-    } else {
-        for pref in &scope.prefixes {
-            let dir = root.join(pref);
-            if dir.is_dir() {
-                walk(root, &dir, pref, &ex_names, &ex_globs, &mut out);
-            }
-        }
-        for file in &scope.tracked_root_files {
-            let path = root.join(file);
-            if path.is_file() && !is_excluded(file, &ex_names, &ex_globs) {
-                out.push(path);
-            }
-        }
-    }
+    collect_with(root, scope, |path, _rel, _meta| out.push(path))?;
     let rels: Vec<String> = out.iter().map(|p| rel_of(root, p)).collect();
     let ignored = git_ignored_set(root, &rels);
     if !ignored.is_empty() {
@@ -339,38 +328,12 @@ pub fn collect(root: &Path, scope: &Scope) -> Result<Vec<PathBuf>, String> {
 /// A file found by [`collect_stamped`]: its path relative to the root and `(mtime_ns, size)`.
 pub type Stamped = (String, Option<(u128, u64)>);
 
-/// What [`collect`] finds, as `(rel, (mtime_ns, size))`, unsorted. The stamp comes from the
-/// directory entry, which on Windows already carries it (one pass instead of one stat per
-/// file); `None` when it cannot be read. For a reader that only compares stamps.
+/// What [`collect`] finds, as `(rel, (mtime_ns, size))`, sorted and deduplicated.
 pub fn collect_stamped(root: &Path, scope: &Scope) -> Result<Vec<Stamped>, String> {
-    if scope.container {
-        return Err("container root is not a project".into());
-    }
-    if !scope.missing_dirs.is_empty() {
-        return Err(format!("missing scope: {}", scope.missing_dirs.join(", ")));
-    }
-    let (ex_names, ex_globs) = excludes(root);
     let mut out = Vec::new();
-    if scope.full_tree {
-        walk_stamped(root, "", &ex_names, &ex_globs, &mut out);
-    } else {
-        for pref in &scope.prefixes {
-            let dir = root.join(pref);
-            if dir.is_dir() {
-                walk_stamped(&dir, pref, &ex_names, &ex_globs, &mut out);
-            }
-        }
-        for file in &scope.tracked_root_files {
-            let path = root.join(file);
-            if path.is_file() && !is_excluded(file, &ex_names, &ex_globs) {
-                let stamp = fs::metadata(&path)
-                    .ok()
-                    .as_ref()
-                    .and_then(crate::cache::stamp_of);
-                out.push((file.clone(), stamp));
-            }
-        }
-    }
+    collect_with(root, scope, |_path, rel, meta| {
+        out.push((rel, meta.as_ref().and_then(crate::cache::stamp_of)));
+    })?;
     let rels: Vec<String> = out.iter().map(|(r, _)| r.clone()).collect();
     let ignored = git_ignored_set(root, &rels);
     if !ignored.is_empty() {
@@ -381,13 +344,82 @@ pub fn collect_stamped(root: &Path, scope: &Scope) -> Result<Vec<Stamped>, Strin
     Ok(out)
 }
 
-fn walk_stamped(
+fn collect_with(
+    root: &Path,
+    scope: &Scope,
+    mut on_file: impl FnMut(PathBuf, String, Option<fs::Metadata>),
+) -> Result<(), String> {
+    if scope.container {
+        return Err("container root is not a project".into());
+    }
+    if !scope.missing_dirs.is_empty() {
+        return Err(format!("missing scope: {}", scope.missing_dirs.join(", ")));
+    }
+    let (ex_names, ex_globs) = excludes(root);
+    let canon_root = crate::root_guard::canonical_clean(root);
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    visited.insert(canon_root.clone());
+    if scope.full_tree {
+        walk_with(
+            &canon_root,
+            root,
+            "",
+            &ex_names,
+            &ex_globs,
+            &mut visited,
+            0,
+            &mut on_file,
+        );
+    } else {
+        for pref in &scope.prefixes {
+            let dir = root.join(pref);
+            if !dir.is_dir() || crate::root_guard::is_symlink_or_junction(&dir, None) {
+                continue;
+            }
+            if let Some(canon_dir) = crate::root_guard::canonical_within_root(&canon_root, &dir) {
+                if visited.insert(canon_dir) {
+                    walk_with(
+                        &canon_root,
+                        &dir,
+                        pref,
+                        &ex_names,
+                        &ex_globs,
+                        &mut visited,
+                        0,
+                        &mut on_file,
+                    );
+                }
+            }
+        }
+        for file in &scope.tracked_root_files {
+            let path = root.join(file);
+            if path.is_file()
+                && !is_excluded(file, &ex_names, &ex_globs)
+                && !crate::root_guard::is_symlink_or_junction(&path, None)
+                && crate::root_guard::canonical_within_root(&canon_root, &path).is_some()
+            {
+                let meta = fs::metadata(&path).ok();
+                on_file(path, file.clone(), meta);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_with(
+    canon_root: &Path,
     dir: &Path,
     rel: &str,
     ex_names: &[String],
     ex_globs: &[String],
-    out: &mut Vec<Stamped>,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+    on_file: &mut impl FnMut(PathBuf, String, Option<fs::Metadata>),
 ) {
+    if depth >= MAX_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -401,85 +433,65 @@ fn walk_stamped(
         if is_excluded(&child, ex_names, ex_globs) {
             continue;
         }
+        let path = ent.path();
         let kind = ent.file_type();
-        let plain = matches!(&kind, Ok(k) if !k.is_symlink());
-        if plain && matches!(&kind, Ok(k) if k.is_file()) && !is_source(Path::new(&name)) {
+        // Never traverse symlinks or Windows NTFS junctions (prevents repo escape and cyclic loops).
+        if crate::root_guard::is_symlink_or_junction(&path, kind.as_ref().ok()) {
             continue;
         }
-        // A symlink follows its target, as in `walk`.
-        let (is_dir, is_file, meta, path) = match kind {
-            Ok(k) if plain => (k.is_dir(), k.is_file(), ent.metadata().ok(), ent.path()),
-            _ => {
-                let path = ent.path();
-                (
-                    path.is_dir(),
-                    path.is_file(),
-                    fs::metadata(&path).ok(),
-                    path,
-                )
-            }
+        let Ok(k) = kind else {
+            continue;
         };
-        if is_dir {
-            walk_stamped(&path, &child, ex_names, ex_globs, out);
-        } else if is_file && is_source(&path) {
-            out.push((child, meta.as_ref().and_then(crate::cache::stamp_of)));
+        if k.is_dir() {
+            if let Some(canon_dir) = crate::root_guard::canonical_within_root(canon_root, &path) {
+                if visited.insert(canon_dir) {
+                    walk_with(
+                        canon_root,
+                        &path,
+                        &child,
+                        ex_names,
+                        ex_globs,
+                        visited,
+                        depth + 1,
+                        on_file,
+                    );
+                }
+            }
+        } else if k.is_file()
+            && is_source(Path::new(&name))
+            && crate::root_guard::canonical_within_root(canon_root, &path).is_some()
+        {
+            let meta = ent.metadata().ok();
+            on_file(path, child, meta);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn walk(
-    root: &Path,
+    canon_root: &Path,
     dir: &Path,
     rel: &str,
     ex_names: &[String],
     ex_globs: &[String],
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
     out: &mut Vec<PathBuf>,
 ) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for ent in entries.flatten() {
-        let path = ent.path();
-        let name = ent.file_name().to_string_lossy().to_string();
-        let child = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel}/{name}")
-        };
-        if is_excluded(&child, ex_names, ex_globs) {
-            continue;
-        }
-        // The directory entry already knows its type; a symlink still follows its target.
-        let (is_dir, is_file) = match ent.file_type() {
-            Ok(kind) if !kind.is_symlink() => (kind.is_dir(), kind.is_file()),
-            _ => (path.is_dir(), path.is_file()),
-        };
-        if is_dir {
-            walk(root, &path, &child, ex_names, ex_globs, out);
-        } else if is_file && is_source(&path) && path.starts_with(root) {
-            out.push(path);
-        }
-    }
+    walk_with(
+        canon_root,
+        dir,
+        rel,
+        ex_names,
+        ex_globs,
+        visited,
+        depth,
+        &mut |path, _rel, _meta| out.push(path),
+    );
 }
 
 pub(crate) fn fnmatch(pat: &str, text: &str) -> bool {
-    fn rec(p: &[u8], t: &[u8]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        if p[0] == b'*' {
-            return rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..]));
-        }
-        if t.is_empty() {
-            return false;
-        }
-        if p[0] == b'?' || p[0] == t[0] {
-            return rec(&p[1..], &t[1..]);
-        }
-        false
-    }
-    rec(pat.as_bytes(), text.as_bytes())
+    crate::glob::wildcard_match(pat, text)
 }
 
 pub fn rel_of(root: &Path, path: &Path) -> String {

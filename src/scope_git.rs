@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -107,13 +107,8 @@ pub fn tracked_root_sources(root: &Path) -> Vec<String> {
 /// `git ls-files` under `root`, relative to it. Empty when git is missing or `root` is not
 /// inside a checkout.
 fn ls_files(root: &Path) -> Vec<String> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
+    let out = crate::proc::git_command(root)
         .args(["ls-files", "-z"])
-        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
     match out {
@@ -132,11 +127,7 @@ pub(crate) fn git_ignored_set(root: &Path, rels: &[String]) -> HashSet<String> {
     if rels.is_empty() || crate::git_index::git_dir(root).is_none() {
         return HashSet::new();
     }
-    let Ok(mut child) = Command::new("git")
-        .arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
+    let Ok(mut child) = crate::proc::git_command(root)
         .args(["check-ignore", "--stdin", "-z"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -282,6 +273,7 @@ pub fn uncovered_dirs(root: &Path, prefixes: &[String]) -> Vec<(String, usize)> 
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
+    let canon_root = crate::root_guard::canonical_clean(root);
     let mut found = Vec::new();
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -289,18 +281,34 @@ pub fn uncovered_dirs(root: &Path, prefixes: &[String]) -> Vec<(String, usize)> 
         if name.starts_with('.')
             || ex_names.iter().any(|n| n == &name)
             || ex_globs.iter().any(|g| fnmatch(g, &name))
+            || crate::root_guard::is_symlink_or_junction(&path, ent.file_type().ok().as_ref())
             || !path.is_dir()
         {
             continue;
         }
+        let Some(canon_dir) = crate::root_guard::canonical_within_root(&canon_root, &path) else {
+            continue;
+        };
         let covered = prefixes.iter().any(|p| {
             p == &name || p.starts_with(&format!("{name}/")) || name.starts_with(&format!("{p}/"))
         });
         if covered {
             continue;
         }
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(canon_root.clone());
+        visited.insert(canon_dir);
         let mut files = Vec::new();
-        walk(root, &path, &name, &ex_names, &ex_globs, &mut files);
+        walk(
+            &canon_root,
+            &path,
+            &name,
+            &ex_names,
+            &ex_globs,
+            &mut visited,
+            0,
+            &mut files,
+        );
         if !files.is_empty() {
             found.push((name, files.len().min(UNCOVERED_COUNT_CAP)));
         }
@@ -336,7 +344,8 @@ pub fn add_uncovered(root: &Path, scope: &Scope) -> Result<Vec<String>, String> 
                 text.push_str(&format!("{dir}/\n"));
             }
         }
-        fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::confinement::confined_write(root, &path, text.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(dirs)
 }

@@ -91,7 +91,11 @@ fn write_library(
         "\nEdges with a conditional, dynamic, barrel, or lower-confidence flag: {flagged}.\n"
     ));
     md.push_str("Run `wikifier cycles` for a break hint on each strongly connected component.\n");
-    fs::write(crate::worktree::state_write(root, "library.md"), md).map_err(|e| e.to_string())
+    crate::confinement::confined_write(
+        root,
+        &crate::worktree::state_write(root, "library.md"),
+        md.as_bytes(),
+    )
 }
 
 fn node_id(ids: &mut BTreeMap<String, usize>, path: &str) -> usize {
@@ -109,8 +113,9 @@ fn esc(path: &str) -> String {
 
 fn write_cards(root: &Path, paths: &[String]) -> Result<(), String> {
     let maps = crate::worktree::staging(root).join("maps");
+    crate::confinement::ensure_confined_path(root, &maps)?;
     if maps.is_dir() {
-        let _ = fs::remove_dir_all(&maps);
+        crate::confinement::confined_remove_dir_all(root, &maps)?;
     }
     let mut prefixes: BTreeSet<String> = BTreeSet::new();
     prefixes.insert(String::new());
@@ -133,10 +138,7 @@ fn write_cards(root: &Path, paths: &[String]) -> Result<(), String> {
         } else {
             maps.join(&prefix).join("_index.json")
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(path, card.to_string()).map_err(|e| e.to_string())?;
+        crate::confinement::confined_write(root, &path, card.to_string().as_bytes())?;
     }
     Ok(())
 }
@@ -194,15 +196,41 @@ pub(crate) fn folder_json(prefix: &str, paths: &[String]) -> Json {
 }
 
 pub fn write_status(root: &Path, body: &Json) -> Result<(), String> {
-    let staging = crate::worktree::staging(root);
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    fs::write(staging.join("incremental_status.json"), body.to_string()).map_err(|e| e.to_string())
+    let path = crate::worktree::staging(root).join("incremental_status.json");
+    crate::confinement::confined_write(root, &path, body.to_string().as_bytes())
+}
+
+/// Reads `incremental_status.json`, distinguishing `NotFound` (`Ok(None)`) from UTF-8,
+/// JSON, or schema corruption (`Err(...)`).
+pub fn read_status_checked(root: &Path) -> Result<Option<Json>, String> {
+    let path = crate::worktree::staging(root).join("incremental_status.json");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if bytes.contains(&0) {
+        return Err(format!(
+            "corrupt incremental_status.json (NUL byte): {}",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("corrupt UTF-8 in {}: {e}", path.display()))?;
+    let val = crate::jsonutil::parse(text)
+        .map_err(|e| format!("corrupt JSON in {}: {e}", path.display()))?;
+    if val.as_object().is_none() {
+        return Err(format!(
+            "corrupt schema in {}: expected JSON object",
+            path.display()
+        ));
+    }
+    Ok(Some(val))
 }
 
 pub fn read_status(root: &Path) -> Json {
-    let path = crate::worktree::staging(root).join("incremental_status.json");
-    fs::read_to_string(path)
+    read_status_checked(root)
         .ok()
-        .and_then(|text| crate::jsonutil::parse(&text).ok())
-        .unwrap_or(Json::obj(vec![]))
+        .flatten()
+        .unwrap_or_else(|| Json::obj(vec![]))
 }

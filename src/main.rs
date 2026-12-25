@@ -1,4 +1,6 @@
-//! `wikifier` CLI. Global `--target` / `--project-root` match the `wikifier.sh` launcher.
+//! `wikifier` CLI. Global `--target` / `--project-root` match the `wikifier.sh` launcher,
+//! enforce dynamic git-root discovery and `$HOME`/filesystem-root refusal via `root_guard`,
+//! and support fast incremental / async `--warm`.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -6,16 +8,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wikifier::api::{self, CLI_COMMANDS, VERSION};
+use wikifier::root_guard;
 use wikifier::timeutil::flush_stdout;
 
 fn main() -> ExitCode {
-    let mut args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         flush_stdout(&format!("wikifier {VERSION}\n"));
         return ExitCode::SUCCESS;
     }
-    let (root, explicit_target, rest) = extract_target(&args);
-    args = rest;
+    let (root, explicit_target, mut allow_home_root, top_warm, mut args) = extract_target(&args);
+    if top_warm && (args.is_empty() || args[0].starts_with('-')) {
+        args.insert(0, "warm".into());
+    }
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_help();
         return ExitCode::SUCCESS;
@@ -35,6 +40,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if command == "mcp" {
+        if !args.is_empty() {
+            eprintln!(
+                "error: unexpected argument(s) for `wikifier mcp`: {}",
+                args.join(" ")
+            );
+            return ExitCode::from(2);
+        }
         if let Err(e) = wikifier::mcp::serve_stdio() {
             eprintln!("error: {e}");
             return ExitCode::from(1);
@@ -42,6 +54,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let mut flags: BTreeMap<String, String> = BTreeMap::new();
+    if top_warm && command != "warm" {
+        flags.insert("warm".into(), "true".into());
+    }
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -89,6 +104,12 @@ fn main() -> ExitCode {
             || a == "--from-commits"
             || a == "--add-uncovered"
             || a == "--entropy"
+            || a == "--allow-home-root"
+            || a == "--background"
+            || a == "--async"
+            || a == "--worker"
+            || a == "--warm"
+            || a == "--verbose"
         {
             flags.insert(a.trim_start_matches('-').to_string(), "true".into());
             i += 1;
@@ -122,6 +143,16 @@ fn main() -> ExitCode {
         positional.push(a.clone());
         i += 1;
     }
+    if flags
+        .get("allow-home-root")
+        .or_else(|| flags.get("allow_home_root"))
+        .is_some_and(|v| v == "true" || v == "1")
+    {
+        allow_home_root = true;
+    }
+    if allow_home_root {
+        flags.insert("allow-home-root".into(), "true".into());
+    }
     if command == "list-paths" {
         if let Some(p) = positional.first() {
             flags.entry("prefix".into()).or_insert_with(|| p.clone());
@@ -132,24 +163,69 @@ fn main() -> ExitCode {
             flags.entry("date".into()).or_insert_with(|| d.clone());
         }
     }
-    let root = if command == "init" && !explicit_target {
+    let candidate = if command == "init" && !explicit_target {
         positional.first().map(PathBuf::from).or(root)
     } else {
         root
-    };
-    let root = match root {
-        Some(r) if r.is_dir() => r,
-        Some(r) => {
-            eprintln!("error: project root does not exist: {}", r.display());
-            return ExitCode::from(1);
+    }
+    .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    // If the implicit CWD is `$HOME` / root and an absolute file path inside a valid git
+    // repo was passed, let `api::dispatch` route to that repo; otherwise validate upfront.
+    let implicit_abs_file = !explicit_target
+        && command != "init"
+        && positional
+            .first()
+            .is_some_and(|p| std::path::Path::new(p).is_absolute());
+
+    let root = if implicit_abs_file && root_guard::is_unsafe_implicit_root(&candidate) {
+        candidate
+    } else {
+        match root_guard::resolve_project_root(&candidate, allow_home_root) {
+            Ok(resolved) => {
+                if resolved.ascended_to_git_root && command != "init" && !positional.is_empty() {
+                    positional[0] = root_guard::rebase_file_for_root(
+                        &resolved.original,
+                        &resolved.root,
+                        &positional[0],
+                    );
+                }
+                if !resolved.root.is_dir() {
+                    eprintln!(
+                        "error: project root does not exist: {}",
+                        resolved.root.display()
+                    );
+                    return ExitCode::from(1);
+                }
+                resolved.root
+            }
+            Err(err) => {
+                if command == "ready" && !flags.contains_key("json") {
+                    eprintln!("error: {err}");
+                } else if command == "ready" {
+                    flush_stdout(&format!("{}\n", wikifier::ready::refused_json(&err)));
+                } else {
+                    flush_stdout(&format!("{}\n", root_guard::root_error_json(&err)));
+                }
+                return ExitCode::from(1);
+            }
         }
-        None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
+
     if !CLI_COMMANDS.contains(&command.as_str()) && command != "mcp" {
         // aliases already listed; unknown falls through to dispatch
     }
     let value = api::dispatch(&command, &root, &positional, &flags);
+    let success = value
+        .get("success")
+        .and_then(|s| s.as_bool())
+        .unwrap_or(false);
     if command == "ready" && !flags.contains_key("json") {
+        if !success {
+            let err = value.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
+        }
         let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("");
         let mut out = format!("{}\n", text("summary"));
         if !text("fix").is_empty() {
@@ -158,10 +234,6 @@ fn main() -> ExitCode {
         flush_stdout(&out);
         return ExitCode::SUCCESS;
     }
-    let success = value
-        .get("success")
-        .and_then(|s| s.as_bool())
-        .unwrap_or(false);
     let textual = flags
         .get("text")
         .map(|s| s == "true" || s == "1")
@@ -209,10 +281,15 @@ fn reason_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn extract_target(args: &[String]) -> (Option<PathBuf>, bool, Vec<String>) {
-    let mut root = env::var("WIKIFIER_PROJECT_ROOT").ok().map(PathBuf::from);
+fn extract_target(args: &[String]) -> (Option<PathBuf>, bool, bool, bool, Vec<String>) {
+    let mut root = env::var("WIKIFIER_PROJECT_ROOT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
     let mut explicit = false;
-    let mut rest = Vec::new();
+    let mut allow_home = false;
+    let mut warm_flag = false;
+    let mut rest: Vec<String> = Vec::new();
     let mut moved = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -247,18 +324,33 @@ fn extract_target(args: &[String]) -> (Option<PathBuf>, bool, Vec<String>) {
             i += 1;
             continue;
         }
+        if a == "--allow-home-root" {
+            allow_home = true;
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--allow-home-root=") {
+            allow_home = v == "true" || v == "1";
+            i += 1;
+            continue;
+        }
+        if a == "--warm" && !rest.iter().any(|x| !x.starts_with('-')) {
+            warm_flag = true;
+            i += 1;
+            continue;
+        }
         rest.push(a.clone());
         i += 1;
     }
     rest.extend(moved);
-    (root, explicit, rest)
+    (root, explicit, allow_home, warm_flag, rest)
 }
 
 fn print_help() {
     let mut names = CLI_COMMANDS.to_vec();
     names.sort();
     flush_stdout(&format!(
-        "wikifier {VERSION}\n\nUsage: wikifier [--target DIR] <command> [args]\n\nCommands:\n{}\n",
+        "wikifier {VERSION}\n\nUsage: wikifier [--project-root DIR] [--allow-home-root] [--warm] <command> [args]\n\nCommands:\n{}\n",
         names
             .iter()
             .map(|n| format!("  {n}"))
@@ -287,7 +379,7 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "hot-files" => ("hot-files [--base REF] [--min-branches N] [--limit N] [--directory DIR]", "Files changed across multiple live git branches, ranked with change-journal hits."),
         "journal" => ("journal [YYYY-MM-DD] [--limit N]", "Journal entries for one day (today by default)."),
         "issues" => ("issues", "The same actions list as suggest-next."),
-        "update-maps" => ("update-maps [--full] [--directory D] [--max-files N] [--stream] [--quiet] [--add-uncovered]", "Parse changed files and rewrite the dependency map, library.md, and folder cards."),
+        "update-maps" => ("update-maps [--full] [--directory D] [--max-files N] [--stream] [--quiet] [--add-uncovered] [--warm]", "Parse changed files and rewrite the dependency map, library.md, and folder cards."),
         "health" => ("health [--summary] [--limit N] [--format text]", "The health matrix: counts and entries (Red and actionable Yellow first under --limit)."),
         "validate" => ("validate", "Check health coverage and that the forward and reverse indexes agree."),
         "rebuild-cache" => ("rebuild-cache", "Rebuild the reverse index from the forward index."),
@@ -304,7 +396,8 @@ fn command_help(command: &str) -> Option<(&'static str, &'static str)> {
         "cache-status" => ("cache-status", "The cache backend and the mapped file count."),
         "autonomous-status" => ("autonomous-status", "Readiness and scope; exit 2 on a scope error."),
         "metrics-snapshot" => ("metrics-snapshot", "Write health counts to .wikifier_staging/metrics_latest.json and append them to metrics_history.jsonl."),
-        "ready" => ("ready [--json]", "One line: is the map ready (ready, empty, stale or damaged), what it holds, and the call that fixes it. Exit 0 either way."),
+        "ready" => ("ready [--json]", "One line: 5-state health (UNINDEXED, INDEXING, READY_EMPTY, READY, ERROR), what the map holds, and the call that fixes it."),
+        "warm" => ("warm [--background|--async] [--wait-ms N] [--full]", "Fast incremental mtime/git cache refresh, or non-blocking background warm for SessionStart."),
         "list-core-tools" => ("list-core-tools", "The daily core tools and the full MCP tool list."),
         "init" => ("init [DIR] [--layout contained|root] [--no-copy] [--no-gitignore]", "Create the path lists, empty health, pending, library, journal, and index.html in DIR (or --target). A new project keeps them under .wikifier/ (layout contained); a project that already has them in its root keeps that layout. In a git repo, writes untracked state exclusions to .git/info/exclude without modifying .gitignore."),
         "monitor" => ("monitor [--interval SECONDS]", "Repeat check-changes and the modularity pass until stopped. Default interval is health_interval_s from .wikifier/config (30s). Does not run update-maps."),

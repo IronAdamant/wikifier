@@ -331,13 +331,39 @@ fn fsync_dir_windows(path: &Path) {
     }
 }
 
+/// Reads trimmed non-empty lines from `path`, distinguishing `NotFound` (`Ok(None)`) from
+/// I/O, NUL-byte, or invalid UTF-8 corruption (`Err`).
+pub(crate) fn read_lines_checked(path: &Path) -> Result<Option<Vec<String>>, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if bytes.contains(&0) {
+        return Err(format!("corrupt store file (NUL byte): {}", path.display()));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("corrupt UTF-8 in {}: {e}", path.display()))?;
+    Ok(Some(
+        text.lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    ))
+}
+
+/// Validates existing cache and health state files fail-closed (`WK-P2-11`).
+/// Missing files are valid (`UNINDEXED` / no health yet); existing corrupt files return `Err`.
+pub fn check_store_integrity(root: &Path) -> Result<(), String> {
+    let _ = read_lines_checked(&paths_file(root))?;
+    crate::cache_commit::validate_index_rows(root)?;
+    let _ = crate::maps_out::read_status_checked(root)?;
+    let _ = crate::artifacts::read_health_checked(root)?;
+    Ok(())
+}
+
 pub(crate) fn read_lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    read_lines_checked(path).ok().flatten().unwrap_or_default()
 }
 
 pub(crate) fn content_lines(path: &Path) -> Vec<String> {
@@ -682,7 +708,8 @@ pub fn write_barrel_record(root: &Path, rel: &str, dsts: &[String]) -> Result<()
             ),
         ),
     ]);
-    atomic_write(
+    crate::confinement::confined_atomic_write(
+        root,
         &store_file(root, "barrels", rel, "json"),
         body.to_string().as_bytes(),
     )

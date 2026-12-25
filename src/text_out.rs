@@ -3,6 +3,10 @@
 use crate::jsonutil::Json;
 
 pub fn render(command: &str, value: &Json) -> Option<String> {
+    render_raw(command, value).map(|s| crate::fence::defang_untrusted(&s))
+}
+
+fn render_raw(command: &str, value: &Json) -> Option<String> {
     if value.get("success").and_then(|s| s.as_bool()) == Some(false) {
         let error = value
             .get("error")

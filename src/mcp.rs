@@ -1,7 +1,7 @@
 //! Stdio MCP (JSON-RPC) over the same functions as the CLI.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -121,7 +121,8 @@ pub fn configure() -> Result<(), String> {
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     let root = env("WIKIFIER_PROJECT_ROOT")
         .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
+        .or_else(|| std::env::current_dir().ok())
+        .filter(|dir| !crate::root_guard::is_unsafe_implicit_root(dir));
     let state = GroupState::load(root, env(TOOLS_VAR), env(DISABLE_VAR))?;
     if let Ok(mut guard) = STATE.lock() {
         *guard = Some(state);
@@ -193,7 +194,23 @@ fn extra_props(name: &str) -> Vec<(&'static str, Json)> {
             "directory",
             string_prop("Limit the result to this project-relative prefix."),
         ),
+        (
+            "allow_home_root",
+            boolean("Allow indexing $HOME or a filesystem root (refused by default)."),
+        ),
+        (
+            "verbose",
+            boolean("Return full unclipped output instead of the compact <=4 KiB default."),
+        ),
     ];
+    if crate::fresh::reads_map(name) {
+        props.push((
+            "wait_ms",
+            integer(
+                "Milliseconds to wait for a cold-start or incremental map refresh before returning non-error indexing progress. Default 5000.",
+            ),
+        ));
+    }
     if takes_worktree(name) {
         props.push((
             "worktree_root",
@@ -580,12 +597,36 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "verify_wikis",
 ];
 
+fn jsonrpc_error(id: Json, code: i64, message: impl Into<String>) -> Json {
+    Json::obj(vec![
+        ("jsonrpc", Json::String("2.0".into())),
+        ("id", id),
+        (
+            "error",
+            Json::obj(vec![
+                ("code", Json::Int(code)),
+                ("message", Json::String(message.into())),
+            ]),
+        ),
+    ])
+}
+
 pub fn handle_message(msg: &Json) -> Option<Json> {
     let id = msg.get("id").cloned();
+    if let Some(ref id_val) = id {
+        if !crate::mcp_compact::is_valid_jsonrpc_id(id_val) {
+            return Some(jsonrpc_error(
+                Json::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null",
+            ));
+        }
+    }
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     id.as_ref()?;
     let result = match method {
         "initialize" => initialize(),
+        "ping" => Json::obj(vec![]),
         "tools/list" => Json::obj(vec![(
             "tools",
             Json::Array(
@@ -601,11 +642,13 @@ pub fn handle_message(msg: &Json) -> Option<Json> {
         "resources/read" => resource_read(msg),
         "prompts/get" => prompt_get(msg),
         "tools/call" => call_tool(msg),
-        _ => Json::obj(vec![
-            ("success", Json::Bool(false)),
-            ("error", Json::String(format!("unknown method {method}"))),
-            ("error_type", Json::String("MethodNotFound".into())),
-        ]),
+        _ => {
+            return Some(jsonrpc_error(
+                id.unwrap_or(Json::Null),
+                -32601,
+                format!("Method not found: {method}"),
+            ));
+        }
     };
     Some(Json::obj(vec![
         ("jsonrpc", Json::String("2.0".into())),
@@ -638,7 +681,7 @@ fn initialize() -> Json {
         ),
     ]);
     let instructions = if state.shaped {
-        format!("{}\n{GUIDE}", state.instructions())
+        crate::fence::defang_untrusted(&format!("{}\n{GUIDE}", state.instructions()))
     } else {
         GUIDE.to_string()
     };
@@ -694,25 +737,50 @@ fn prompts_list() -> Json {
 }
 
 /// The project root for one call and where it came from: the `project_root` argument, else
-/// `WIKIFIER_PROJECT_ROOT`, else the server's working directory. A blank argument is used
-/// as given, so the error names it instead of quietly using something else.
-fn resolve_root(args: Option<&Json>) -> (PathBuf, &'static str) {
-    if let Some(given) = args
-        .and_then(|a| a.get("project_root"))
-        .and_then(|r| r.as_str())
-    {
-        return (PathBuf::from(given), "the project_root argument");
+/// `WIKIFIER_PROJECT_ROOT`, else the server's working directory. Blank/whitespace strings and
+/// non-string values (excluding `null`) fail closed with `InvalidProjectRoot`.
+fn resolve_root(args: Option<&Json>) -> Result<(PathBuf, &'static str), Json> {
+    if let Some(raw) = args.and_then(|a| a.get("project_root")) {
+        match raw {
+            Json::Null => {}
+            Json::String(given) => {
+                let trimmed = given.trim();
+                if trimmed.is_empty() {
+                    return Err(Json::obj(vec![
+                        ("success", Json::Bool(false)),
+                        (
+                            "error",
+                            Json::String(format!(
+                                "project root {given:?} (the project_root argument) must be a non-empty path string"
+                            )),
+                        ),
+                        ("error_type", Json::String("InvalidProjectRoot".into())),
+                    ]));
+                }
+                return Ok((PathBuf::from(trimmed), "the project_root argument"));
+            }
+            _ => {
+                return Err(Json::obj(vec![
+                    ("success", Json::Bool(false)),
+                    (
+                        "error",
+                        Json::String("project_root must be a string path".into()),
+                    ),
+                    ("error_type", Json::String("InvalidProjectRoot".into())),
+                ]));
+            }
+        }
     }
     if let Some(var) = std::env::var("WIKIFIER_PROJECT_ROOT")
         .ok()
         .filter(|v| !v.trim().is_empty())
     {
-        return (PathBuf::from(var), "WIKIFIER_PROJECT_ROOT");
+        return Ok((PathBuf::from(var), "WIKIFIER_PROJECT_ROOT"));
     }
-    (
+    Ok((
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         "the server's working directory",
-    )
+    ))
 }
 
 fn call_tool(msg: &Json) -> Json {
@@ -729,43 +797,93 @@ fn call_tool(msg: &Json) -> Json {
             ("error", Json::String(active().refusal(&name))),
             ("error_type", Json::String("ToolDisabled".into())),
         ]);
-        return tool_result(refusal, false, &name);
+        return tool_result(refusal, false, &name, true, None);
     }
     if let Some(err) = missing_required(&name, args.as_ref()) {
-        return tool_result(err, false, &name);
+        return tool_result(err, false, &name, true, None);
     }
-    let (mut root, mut root_source) = resolve_root(args.as_ref());
+    let allow_home_root =
+        arg_on(args.as_ref(), "allow_home_root") || arg_on(args.as_ref(), "allow-home-root");
+    let verbose_arg = arg_on(args.as_ref(), "verbose");
+    let max_bytes = args
+        .as_ref()
+        .and_then(|a| a.get("max_bytes").or_else(|| a.get("max-bytes")))
+        .and_then(|value| match value {
+            Json::Int(n) if *n > 0 => Some(*n as usize),
+            Json::String(s) => s.trim().parse::<usize>().ok().filter(|n| *n > 0),
+            _ => None,
+        });
+    let explicit_root = args
+        .as_ref()
+        .and_then(|a| a.get("project_root"))
+        .and_then(|r| r.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let textual_early = args
+        .as_ref()
+        .and_then(|a| a.get("format"))
+        .and_then(|v| v.as_str())
+        == Some("text");
+    let (mut root, mut root_source) = match resolve_root(args.as_ref()) {
+        Ok(pair) => pair,
+        Err(err) => return tool_result(err, textual_early, &name, true, None),
+    };
     let mut flags = BTreeMap::new();
+    if allow_home_root {
+        flags.insert("allow-home-root".into(), "true".into());
+    }
     let mut positional = Vec::new();
-    if let Some(file) = args
+    let raw_file = args
         .as_ref()
         .and_then(|a| a.get("file"))
         .and_then(|f| f.as_str())
-    {
-        // From a folder of projects, a file path that starts with a project's folder names
-        // the project: answer for it instead of refusing the folder. If `file` is an absolute
-        // path into another git checkout (and `project_root` was not explicitly given), target
-        // that checkout so the first call works with no `project_root`.
-        let explicit_root = args
-            .as_ref()
-            .and_then(|a| a.get("project_root"))
-            .and_then(|r| r.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
+        .map(str::to_string);
+    // When `project_root` was NOT explicitly passed, an absolute `file` inside a valid git
+    // repo redirects to that checkout before checking CWD (so launching MCP from `$HOME`
+    // still works when the caller passes an absolute repo file path).
+    let mut routed_file: Option<String> = None;
+    if !explicit_root {
+        if let Some(file) = raw_file.as_deref() {
+            if let Some((proj, rel)) = crate::scope::project_for_absolute(&root, file) {
+                root = proj;
+                root_source = "the git repository containing the file path";
+                routed_file = Some(rel);
+            }
+        }
+    }
+    let resolved_root = match crate::root_guard::resolve_project_root(&root, allow_home_root) {
+        Ok(res) => res,
+        Err(err) => {
+            return tool_result(
+                crate::root_guard::root_error_json_with_source(&root, root_source, &err),
+                textual_early,
+                &name,
+                true,
+                None,
+            );
+        }
+    };
+    let original_root = resolved_root.original;
+    let ascended = resolved_root.ascended_to_git_root;
+    root = resolved_root.root;
+    if let Some(rel) = routed_file {
+        positional.push(rel);
+    } else if let Some(file) = raw_file.as_deref() {
+        // From a folder of projects (already verified not `$HOME`/root), a file path starting
+        // with a child project's folder targets that child project.
         match crate::scope::child_project_for(&root, file) {
             Some((child, rel)) => {
                 root = child;
                 root_source = "the project folder the file path starts with";
                 positional.push(rel);
             }
-            None if !explicit_root => match crate::scope::project_for_absolute(&root, file) {
-                Some((proj, rel)) => {
-                    root = proj;
-                    root_source = "the git repository containing the file path";
-                    positional.push(rel);
-                }
-                None => positional.push(file.to_string()),
-            },
-            None => positional.push(file.to_string()),
+            None => {
+                let rebased = if ascended {
+                    crate::root_guard::rebase_file_for_root(&original_root, &root, file)
+                } else {
+                    file.to_string()
+                };
+                positional.push(rebased);
+            }
         }
     }
     if let Some(reason) = args
@@ -917,10 +1035,19 @@ fn call_tool(msg: &Json) -> Json {
     if matches!(name.as_str(), "session_bootstrap" | "get_project_status")
         && !flags.contains_key("limit")
     {
-        flags.insert("limit".into(), MCP_BOOTSTRAP_FILES.to_string());
+        if verbose_arg {
+            flags.insert("limit".into(), "0".into());
+        } else {
+            flags.insert("limit".into(), MCP_BOOTSTRAP_FILES.to_string());
+        }
     }
-    // Tools whose reply grows with the repository answer compactly unless `full: true`.
-    let compact_limit = if arg_on(args.as_ref(), "full") {
+    let explicit_zero_cap = matches!(
+        api::Cap::from_flags(&flags, &["limit", "max-items", "max-files"]),
+        api::Cap::All
+    );
+    let verbose_effective = verbose_arg || arg_on(args.as_ref(), "full") || explicit_zero_cap;
+    // Tools whose reply grows with the repository answer compactly unless `full` / `verbose`.
+    let compact_limit = if verbose_effective {
         None
     } else {
         // `limit: 0` is "no cap", the same as `full: true` (api::Cap).
@@ -960,28 +1087,92 @@ fn call_tool(msg: &Json) -> Json {
         from_arg,
         std::env::var("WIKIFIER_MCP_DEADLINE_S").ok().as_deref(),
     );
+    let wait_ms_arg = crate::warm::parse_wait_ms_json(
+        args.as_ref()
+            .and_then(|a| a.get("wait_ms").or_else(|| a.get("wait-ms"))),
+    );
+    let is_read_tool = crate::fresh::reads_map(&tool_name);
+    let effective_wait_ms = wait_ms_arg
+        .unwrap_or_else(|| crate::warm::DEFAULT_WAIT_MS.min(deadline.saturating_mul(1000)));
+
+    if !root.is_dir() {
+        let missing = Json::obj(vec![
+            ("success", Json::Bool(false)),
+            (
+                "error",
+                Json::String(format!(
+                    "project root {:?} ({root_source}) is not a directory. Omit project_root to use the server's working directory, or pass an absolute path.",
+                    root.display().to_string()
+                )),
+            ),
+            ("error_type", Json::String("ProjectRootError".into())),
+        ]);
+        return tool_result(missing, textual, &tool_name, true, None);
+    }
+
+    if is_read_tool {
+        if let Some(job) = crate::warm::wait_for_active_job(&root, effective_wait_ms) {
+            let progress = crate::warm::indexing_progress_as_json(&job.job_id, &job.progress);
+            return tool_result(progress, textual, &tool_name, true, None);
+        }
+    }
+
+    let needs_build = is_read_tool && crate::warm::needs_build_or_refresh(&root, &tool_name);
+    let indexing_job_id = needs_build.then(|| crate::warm::next_job_id("index"));
+    if needs_build && effective_wait_ms == 0 {
+        let job_id = indexing_job_id
+            .clone()
+            .unwrap_or_else(|| crate::warm::next_job_id("index"));
+        let bg_root = root.clone();
+        let bg_job = job_id.clone();
+        let opted = crate::layout::opted_in(&bg_root);
+        std::thread::spawn(move || {
+            let _guard =
+                crate::warm::IndexingGuard::enter(&bg_root, bg_job, "building import map", opted);
+            if opted {
+                let _ = api::warm_refresh_sync(&bg_root, false);
+            } else {
+                let _ = api::dispatch(&name, &bg_root, &positional, &flags);
+            }
+        });
+        let progress = crate::warm::indexing_progress_as_json(&job_id, "building import map");
+        return tool_result(progress, textual, &tool_name, true, None);
+    }
+
     let (tx, rx) = mpsc::channel();
+    let worker_job = indexing_job_id.clone();
     std::thread::spawn(move || {
-        let value = if !root.is_dir() {
-            Json::obj(vec![
-                ("success", Json::Bool(false)),
-                (
-                    "error",
-                    Json::String(format!(
-                        "project root {:?} ({root_source}) is not a directory. Omit project_root to use the server's working directory, or pass an absolute path.",
-                        root.display().to_string()
-                    )),
-                ),
-                ("error_type", Json::String("ProjectRootError".into())),
-            ])
-        } else {
-            api::dispatch(&name, &root, &positional, &flags)
-        };
+        let _guard = worker_job.map(|job_id| {
+            let opted = crate::layout::opted_in(&root);
+            crate::warm::IndexingGuard::enter(&root, job_id, "building import map", opted)
+        });
+        let value = api::dispatch(&name, &root, &positional, &flags);
         let _ = tx.send(value);
     });
-    let value = match rx.recv_timeout(Duration::from_secs(deadline)) {
+    let wait_budget = if needs_build {
+        Duration::from_millis(effective_wait_ms)
+    } else {
+        Duration::from_secs(deadline)
+    };
+    let value = match rx.recv_timeout(wait_budget) {
         Ok(value) => value,
-        Err(_) => Json::obj(vec![
+        Err(mpsc::RecvTimeoutError::Timeout) if needs_build => {
+            let job_id = indexing_job_id.unwrap_or_else(|| crate::warm::next_job_id("index"));
+            let progress = crate::warm::indexing_progress_as_json(
+                &job_id,
+                &format!("building import map (exceeded wait_ms={effective_wait_ms})"),
+            );
+            return tool_result(progress, textual, &tool_name, true, None);
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Json::obj(vec![
+            ("success", Json::Bool(false)),
+            (
+                "error",
+                Json::String("mcp worker terminated unexpectedly before producing a reply".into()),
+            ),
+            ("error_type", Json::String("WorkerDisconnected".into())),
+        ]),
+        Err(mpsc::RecvTimeoutError::Timeout) => Json::obj(vec![
             ("success", Json::Bool(false)),
             (
                 "error",
@@ -992,16 +1183,22 @@ fn call_tool(msg: &Json) -> Json {
             ("may_still_complete", Json::Bool(true)),
         ]),
     };
-    let value = match compact_limit {
-        Some(limit) => crate::mcp_compact::compact(&tool_name, value, limit),
-        None => value,
-    };
+    // Redact high-confidence secrets BEFORE compact byte-budget shaping so
+    // truncation can never slice a secret in half before redaction (`MR2-L-6`).
+    let value = crate::redact::redact_json(value);
+    let value = crate::mcp_compact::shape_mcp_reply(
+        &tool_name,
+        value,
+        compact_limit,
+        verbose_effective,
+        max_bytes,
+    );
     let value = if tool_name == "list_core_tools" && groups_state().shaped {
         with_active_groups(value)
     } else {
         value
     };
-    tool_result(value, textual, &tool_name)
+    tool_result(value, textual, &tool_name, verbose_effective, max_bytes)
 }
 
 /// `list_core_tools` under `WIKIFIER_TOOLS` / `WIKIFIER_DISABLE`: only the tools this
@@ -1102,10 +1299,23 @@ fn missing_required(name: &str, args: Option<&Json>) -> Option<Json> {
     ]))
 }
 
-fn tool_result(value: Json, textual: bool, tool_name: &str) -> Json {
+fn tool_result(
+    value: Json,
+    textual: bool,
+    tool_name: &str,
+    verbose: bool,
+    max_bytes: Option<usize>,
+) -> Json {
+    let value = crate::fence::defang_json(crate::redact::redact_json(value));
     let is_error = value.get("success").and_then(|s| s.as_bool()) == Some(false);
     let text = if textual {
-        crate::text_out::render(tool_name, &value).unwrap_or_else(|| value.to_string())
+        let prose = crate::text_out::render(tool_name, &value).unwrap_or_else(|| value.to_string());
+        let safe_prose = crate::redact::redact_secrets(&prose);
+        crate::fence::defang_untrusted(&crate::mcp_compact::shape_mcp_text(
+            &safe_prose,
+            verbose,
+            max_bytes,
+        ))
     } else {
         value.to_string()
     };
@@ -1148,36 +1358,81 @@ fn arg_on(args: Option<&Json>, key: &str) -> bool {
     }
 }
 
+fn read_confined_resource(root: &std::path::Path, rel: &str) -> Result<String, Json> {
+    let path = crate::layout::path(root, rel);
+    if let Err(err) = crate::confinement::ensure_confined_path(root, &path) {
+        return Err(Json::obj(vec![
+            ("success", Json::Bool(false)),
+            ("error", Json::String(err)),
+            ("error_type", Json::String("PathTraversalError".into())),
+        ]));
+    }
+    if path.exists() || crate::root_guard::is_symlink_or_junction(&path, None) {
+        if !crate::worktree::path_allowed(root, &path) {
+            return Err(Json::obj(vec![
+                ("success", Json::Bool(false)),
+                (
+                    "error",
+                    Json::String(format!(
+                        "resource path escapes project root: {}",
+                        path.display()
+                    )),
+                ),
+                ("error_type", Json::String("PathTraversalError".into())),
+            ]));
+        }
+        return Ok(std::fs::read_to_string(&path).unwrap_or_default());
+    }
+    Ok(String::new())
+}
+
 fn resource_read(msg: &Json) -> Json {
     let params = msg.get("params");
     let uri = params
         .and_then(|p| p.get("uri"))
         .and_then(|u| u.as_str())
         .unwrap_or("");
-    let root = params
-        .and_then(|p| p.get("project_root"))
-        .and_then(|r| r.as_str())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("WIKIFIER_PROJECT_ROOT")
-                .ok()
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let text = match uri {
-        "wikifier://library" => {
-            std::fs::read_to_string(crate::layout::path(&root, "library.md")).unwrap_or_default()
-        }
-        "wikifier://health" => {
-            std::fs::read_to_string(crate::layout::path(&root, "file_health.md"))
-                .unwrap_or_default()
-        }
-        "wikifier://pending" => {
-            std::fs::read_to_string(crate::layout::path(&root, "pending_updates.md"))
-                .unwrap_or_default()
-        }
+    let allow_home_root = arg_on(params, "allow_home_root") || arg_on(params, "allow-home-root");
+    let (raw_root, _) = match resolve_root(params) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let root = match crate::root_guard::resolve_project_root(&raw_root, allow_home_root) {
+        Ok(res) => res.root,
+        Err(err) => return crate::root_guard::root_error_json(&err),
+    };
+    let raw_text = match uri {
+        "wikifier://library" => match read_confined_resource(&root, "library.md") {
+            Ok(t) => t,
+            Err(e) => return e,
+        },
+        "wikifier://health" => match read_confined_resource(&root, "file_health.md") {
+            Ok(t) => t,
+            Err(e) => return e,
+        },
+        "wikifier://pending" => match read_confined_resource(&root, "pending_updates.md") {
+            Ok(t) => t,
+            Err(e) => return e,
+        },
         "wikifier://journal" => {
-            let entries = api::read_journal(&root, None);
+            let jdir = crate::worktree::state(&root, "journal");
+            if let Err(err) = crate::confinement::ensure_confined_path(&root, &jdir) {
+                return Json::obj(vec![
+                    ("success", Json::Bool(false)),
+                    ("error", Json::String(err)),
+                    ("error_type", Json::String("PathTraversalError".into())),
+                ]);
+            }
+            let entries = match crate::artifacts::read_journal_checked(&root, None) {
+                Ok(e) => e,
+                Err(err) => {
+                    return Json::obj(vec![
+                        ("success", Json::Bool(false)),
+                        ("error", Json::String(err)),
+                        ("error_type", Json::String("PathTraversalError".into())),
+                    ])
+                }
+            };
             let mut text = String::new();
             for entry in entries {
                 let _ = std::fmt::Write::write_fmt(
@@ -1198,12 +1453,14 @@ fn resource_read(msg: &Json) -> Json {
             ])
         }
     };
+    let redacted = crate::redact::redact_secrets(&raw_text);
+    let fenced = crate::fence::fence_resource_body(&redacted);
     Json::obj(vec![(
         "contents",
         Json::Array(vec![Json::obj(vec![
             ("uri", Json::String(uri.into())),
             ("mimeType", Json::String("text/markdown".into())),
-            ("text", Json::String(text)),
+            ("text", Json::String(fenced)),
         ])]),
     )])
 }
@@ -1266,20 +1523,56 @@ pub fn serve_stdio() -> Result<(), String> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = std::io::stdout().lock();
+    let mut raw_buf = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+        match crate::mcp_compact::read_bounded_line(
+            &mut reader,
+            &mut raw_buf,
+            crate::mcp_compact::MAX_MCP_LINE_BYTES,
+        )
+        .map_err(|e| e.to_string())?
+        {
+            crate::mcp_compact::LineRead::Eof => break,
+            crate::mcp_compact::LineRead::TooLarge(id) => {
+                let err = jsonrpc_error(
+                    id.unwrap_or(Json::Null),
+                    -32600,
+                    "Invalid Request: line exceeds maximum size",
+                );
+                writeln!(stdout, "{err}").map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
+            crate::mcp_compact::LineRead::Line => {}
         }
+        let line = match std::str::from_utf8(&raw_buf) {
+            Ok(s) => s,
+            Err(_) => {
+                let err = jsonrpc_error(Json::Null, -32700, "Parse error: invalid UTF-8");
+                writeln!(stdout, "{err}").map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let msg = match jsonutil::parse(trimmed) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                let err = jsonrpc_error(Json::Null, -32700, format!("Parse error: {e}"));
+                writeln!(stdout, "{err}").map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
         };
+        if !matches!(msg, Json::Object(_)) {
+            let err = jsonrpc_error(Json::Null, -32600, "Invalid Request: expected JSON object");
+            writeln!(stdout, "{err}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
         if refresh() {
             writeln!(stdout, "{LIST_CHANGED}").map_err(|e| e.to_string())?;
         }

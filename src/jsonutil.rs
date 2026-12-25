@@ -128,17 +128,31 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// Maximum JSON nesting depth allowed during parsing (prevents stack overflow).
+pub const MAX_JSON_DEPTH: usize = crate::velum::json::MAX_NESTING_DEPTH;
+
 pub fn parse(input: &str) -> Result<Json, String> {
-    let mut p = Parser {
-        s: input.as_bytes(),
-        i: 0,
-    };
-    let v = p.value()?;
-    p.skip();
-    if p.i != p.s.len() {
-        return Err("trailing json".into());
+    let val = crate::velum::json::JsonValue::parse(input).map_err(|e| e.to_string())?;
+    Ok(from_velum(val))
+}
+
+fn from_velum(value: crate::velum::json::JsonValue) -> Json {
+    match value {
+        crate::velum::json::JsonValue::Null => Json::Null,
+        crate::velum::json::JsonValue::Bool(b) => Json::Bool(b),
+        crate::velum::json::JsonValue::Int(n) => Json::Int(n),
+        crate::velum::json::JsonValue::Float(f) => Json::Float(f),
+        crate::velum::json::JsonValue::Str(s) => Json::String(s),
+        crate::velum::json::JsonValue::Array(items) => {
+            Json::Array(items.into_iter().map(from_velum).collect())
+        }
+        crate::velum::json::JsonValue::Object(entries) => Json::from_pairs(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, from_velum(v)))
+                .collect(),
+        ),
     }
-    Ok(v)
 }
 
 /// Drop `//` and `/* */` comments that sit outside strings, then parse.
@@ -187,179 +201,4 @@ pub fn strip_json_comments(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
-}
-
-impl Parser<'_> {
-    fn skip(&mut self) {
-        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn value(&mut self) -> Result<Json, String> {
-        self.skip();
-        if self.i >= self.s.len() {
-            return Err("unexpected end".into());
-        }
-        match self.s[self.i] {
-            b'n' => self.lit(b"null", Json::Null),
-            b't' => self.lit(b"true", Json::Bool(true)),
-            b'f' => self.lit(b"false", Json::Bool(false)),
-            b'"' => Ok(Json::String(self.string()?)),
-            b'[' => self.array(),
-            b'{' => self.object(),
-            b'-' | b'0'..=b'9' => self.number(),
-            c => Err(format!("bad json byte {c}")),
-        }
-    }
-    fn lit(&mut self, expect: &[u8], v: Json) -> Result<Json, String> {
-        if self.s[self.i..].starts_with(expect) {
-            self.i += expect.len();
-            Ok(v)
-        } else {
-            Err("bad literal".into())
-        }
-    }
-    fn string(&mut self) -> Result<String, String> {
-        self.i += 1;
-        let mut out: Vec<u8> = Vec::new();
-        while self.i < self.s.len() {
-            let c = self.s[self.i];
-            self.i += 1;
-            match c {
-                b'"' => return String::from_utf8(out).map_err(|e| e.to_string()),
-                b'\\' => {
-                    if self.i >= self.s.len() {
-                        return Err("bad escape".into());
-                    }
-                    let e = self.s[self.i];
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push(b'"'),
-                        b'\\' => out.push(b'\\'),
-                        b'/' => out.push(b'/'),
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'u' => {
-                            if self.i + 4 > self.s.len() {
-                                return Err("bad unicode".into());
-                            }
-                            let hex = std::str::from_utf8(&self.s[self.i..self.i + 4])
-                                .map_err(|e| e.to_string())?;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-                            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                            self.i += 4;
-                        }
-                        _ => return Err("bad escape".into()),
-                    }
-                }
-                c => out.push(c),
-            }
-        }
-        Err("unterminated string".into())
-    }
-    fn number(&mut self) -> Result<Json, String> {
-        let start = self.i;
-        if self.s[self.i] == b'-' {
-            self.i += 1;
-        }
-        while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
-            self.i += 1;
-        }
-        let mut float = false;
-        if self.i < self.s.len() && self.s[self.i] == b'.' {
-            float = true;
-            self.i += 1;
-            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
-                self.i += 1;
-            }
-        }
-        if self.i < self.s.len() && (self.s[self.i] == b'e' || self.s[self.i] == b'E') {
-            float = true;
-            self.i += 1;
-            if self.i < self.s.len() && (self.s[self.i] == b'+' || self.s[self.i] == b'-') {
-                self.i += 1;
-            }
-            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
-                self.i += 1;
-            }
-        }
-        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|e| e.to_string())?;
-        if float {
-            text.parse::<f64>()
-                .map(Json::Float)
-                .map_err(|e| e.to_string())
-        } else {
-            text.parse::<i64>()
-                .map(Json::Int)
-                .map_err(|e| e.to_string())
-        }
-    }
-    fn array(&mut self) -> Result<Json, String> {
-        self.i += 1;
-        let mut items = Vec::new();
-        self.skip();
-        if self.i < self.s.len() && self.s[self.i] == b']' {
-            self.i += 1;
-            return Ok(Json::Array(items));
-        }
-        loop {
-            items.push(self.value()?);
-            self.skip();
-            if self.i >= self.s.len() {
-                return Err("unterminated array".into());
-            }
-            if self.s[self.i] == b']' {
-                self.i += 1;
-                break;
-            }
-            if self.s[self.i] != b',' {
-                return Err("expected comma".into());
-            }
-            self.i += 1;
-        }
-        Ok(Json::Array(items))
-    }
-    fn object(&mut self) -> Result<Json, String> {
-        self.i += 1;
-        let mut map = BTreeMap::new();
-        self.skip();
-        if self.i < self.s.len() && self.s[self.i] == b'}' {
-            self.i += 1;
-            return Ok(Json::Object(map));
-        }
-        loop {
-            self.skip();
-            if self.i >= self.s.len() || self.s[self.i] != b'"' {
-                return Err("expected key".into());
-            }
-            let key = self.string()?;
-            self.skip();
-            if self.i >= self.s.len() || self.s[self.i] != b':' {
-                return Err("expected colon".into());
-            }
-            self.i += 1;
-            map.insert(key, self.value()?);
-            self.skip();
-            if self.i >= self.s.len() {
-                return Err("unterminated object".into());
-            }
-            if self.s[self.i] == b'}' {
-                self.i += 1;
-                break;
-            }
-            if self.s[self.i] != b',' {
-                return Err("expected comma".into());
-            }
-            self.i += 1;
-        }
-        Ok(Json::Object(map))
-    }
 }

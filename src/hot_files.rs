@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::jsonutil::Json;
 
@@ -14,13 +14,8 @@ pub const DEFAULT_MIN_BRANCHES: usize = 2;
 pub const DEFAULT_LIMIT: usize = 20;
 
 fn git_stdout(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
+    let out = crate::proc::git_command(root)
         .args(args)
-        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -90,15 +85,10 @@ pub fn report(
     directory: Option<&str>,
 ) -> Json {
     if let Some(raw) = base.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.starts_with('-') {
+        if let Err(msg) = crate::confinement::validate_git_ref_or_range(raw, "base") {
             return Json::obj(vec![
                 ("success", Json::Bool(false)),
-                (
-                    "error",
-                    Json::String(format!(
-                        "invalid base ref '{raw}': ref cannot start with '-'"
-                    )),
-                ),
+                ("error", Json::String(msg)),
                 ("error_type", Json::String("InvalidArguments".into())),
             ]);
         }

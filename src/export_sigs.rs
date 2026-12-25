@@ -145,7 +145,7 @@ impl Sigs {
             }
             text.push('\n');
         }
-        crate::cache::atomic_write(&path(root), text.as_bytes())
+        crate::confinement::confined_atomic_write(root, &path(root), text.as_bytes())
     }
 }
 

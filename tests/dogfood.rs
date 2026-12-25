@@ -285,8 +285,10 @@ fn prepare_edit_on_this_repo_lists_api_dependents() {
         "src/mcp.rs",
         "src/mcp_groups.rs",
         "src/ready.rs",
+        "src/warm.rs",
         "src/worktree.rs",
         "tests/agent_args.rs",
+        "tests/agy_p0_conventions.rs",
         // These reach `api.rs` through `pub use api::{...}` in `src/lib.rs` (5.6.0).
         "tests/behaviour_gaps.rs",
         "tests/cache_and_artifacts.rs",

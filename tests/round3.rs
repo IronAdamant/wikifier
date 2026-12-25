@@ -346,9 +346,12 @@ fn project_root_is_optional_and_a_wrong_one_says_what_was_used() {
     );
     // No project_root: the server's working directory is used and the map builds itself.
     assert_eq!(strings(&structured(&got[1]), "dependents"), ["src/a.py"]);
-    for (i, shown) in [(2, "\"\""), (3, "/no/such/dir")] {
+    for (i, shown, kind) in [
+        (2, "\"\"", "InvalidProjectRoot"),
+        (3, "/no/such/dir", "ProjectRootError"),
+    ] {
         let reply = structured(&got[i]);
-        assert_eq!(text(&reply, "error_type"), "ProjectRootError", "{reply}");
+        assert_eq!(text(&reply, "error_type"), kind, "{reply}");
         let error = text(&reply, "error");
         assert!(error.contains("the project_root argument"), "{error}");
         assert!(error.contains(shown), "{error}");

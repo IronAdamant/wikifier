@@ -228,16 +228,13 @@ pub(crate) fn init_choice(root: &Path, requested: Option<Layout>) -> Result<Layo
 pub(crate) fn write_layout(root: &Path, layout: Layout) -> Result<bool, String> {
     let path = root.join(LAYOUT_FILE);
     let result = if layout == Layout::Contained && !path.is_file() {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(
+        crate::confinement::confined_write(
+            root,
             &path,
-            "contained\n\
+            b"contained\n\
              # Wikifier keeps its state (health, pending, library, journal, scope lists, cache)\n\
              # in this directory. Removing this file points Wikifier back at the project root.\n",
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         Ok(true)
     } else {
         Ok(false)
@@ -288,13 +285,8 @@ const GITIGNORE_BEGIN: &str = "# >>> wikifier state (added by `wikifier init`)";
 const GITIGNORE_END: &str = "# <<< wikifier state";
 
 fn git_lines(root: &Path, args: &[&str]) -> Option<Vec<String>> {
-    let out = std::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
+    let out = crate::proc::git_command(root)
         .args(args)
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -391,7 +383,19 @@ pub(crate) fn ensure_gitignore(root: &Path, dashboard: &str) -> Json {
             .into(),
         );
     }
+    if crate::root_guard::is_symlink_or_junction(&path, None) {
+        return Json::String("write_failed".into());
+    }
     if let Some(parent) = path.parent() {
+        if crate::root_guard::is_symlink_or_junction(parent, None) {
+            return Json::String("write_failed".into());
+        }
+        if parent
+            .parent()
+            .is_some_and(|gp| crate::root_guard::is_symlink_or_junction(gp, None))
+        {
+            return Json::String("write_failed".into());
+        }
         if fs::create_dir_all(parent).is_err() {
             return Json::String("write_failed".into());
         }

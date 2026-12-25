@@ -578,7 +578,10 @@ async function run(cmd, btn) {
   if (state.running) return; state.running = true; btn.disabled = true;
   const con = $('#console'); con.classList.add('show'); con.textContent = '$ wikifier ' + cmd + '\nrunning…';
   try {
-    const r = await fetch('/__wikifier/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd }) });
+    const tok = document.querySelector('meta[name="wikifier-token"]')?.content || '';
+    const headers = { 'Content-Type': 'application/json' };
+    if (tok) headers['X-Wikifier-Token'] = tok;
+    const r = await fetch('/__wikifier/run', { method: 'POST', headers, body: JSON.stringify({ cmd }) });
     const out = await r.json();
     con.textContent = '$ wikifier ' + cmd + '\n' + (out.output || out.error || '') + '\n— ' + (out.ok ? 'done' : 'failed') + ' in ' + (out.duration_s ?? '?') + 's';
     toast(out.ok ? cmd + ' finished' : cmd + ' failed'); await loadAll();
@@ -594,7 +597,8 @@ function snapshot() {
 }
 async function stopServer() {
   if (!confirm('Stop the wikifier serve process? This page will go offline.')) return;
-  try { await fetch('/__wikifier/shutdown', { method: 'POST' }); } catch (e) { /* connection drop = stopped */ }
+  const tok = document.querySelector('meta[name="wikifier-token"]')?.content || '';
+  try { await fetch('/__wikifier/shutdown', { method: 'POST', headers: tok ? { 'X-Wikifier-Token': tok } : {} }); } catch (e) { /* connection drop = stopped */ }
   $('#halt-msg').innerHTML = 'Run <code>wikifier serve</code> in the project folder again, then reload.'; $('#halt').classList.add('show');
 }
 

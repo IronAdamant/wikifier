@@ -246,27 +246,73 @@ fn unopted_repo_reads_create_zero_files_or_dirs() {
 #[test]
 fn all_git_spawns_use_no_optional_locks() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for rel in ["src/fresh.rs", "src/layout.rs", "src/api.rs"] {
-        let text = fs::read_to_string(manifest.join(rel)).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        let mut found = 0usize;
-        for (i, line) in lines.iter().enumerate() {
-            if line.contains("Command::new(\"git\")") {
-                found += 1;
-                let window = lines[i..(i + 6).min(lines.len())].join("\n");
-                assert!(
-                    window.contains("--no-optional-locks"),
-                    "{rel}:{} missing --no-optional-locks:\n{window}",
-                    i + 1
-                );
-                assert!(
-                    window.contains("GIT_OPTIONAL_LOCKS"),
-                    "{rel}:{} missing GIT_OPTIONAL_LOCKS:\n{window}",
-                    i + 1
-                );
-            }
+    let proc_text = fs::read_to_string(manifest.join("src/proc.rs")).unwrap();
+    let proc_lines: Vec<&str> = proc_text.lines().collect();
+    assert!(
+        !proc_text.contains("Command::new(\"git\")"),
+        "src/proc.rs must resolve trusted OS git via system_git(), never bare Command::new(\"git\")"
+    );
+    let mut found = 0usize;
+    for (i, line) in proc_lines.iter().enumerate() {
+        if line.contains("fn git_command(") {
+            found += 1;
+            let window = proc_lines[i..(i + 16).min(proc_lines.len())].join("\n");
+            assert!(
+                window.contains("system_git()"),
+                "src/proc.rs:{} missing system_git():\n{window}",
+                i + 1
+            );
+            assert!(
+                window.contains("--no-optional-locks"),
+                "src/proc.rs:{} missing --no-optional-locks:\n{window}",
+                i + 1
+            );
+            assert!(
+                window.contains("core.fsmonitor=false"),
+                "src/proc.rs:{} missing core.fsmonitor=false:\n{window}",
+                i + 1
+            );
+            assert!(
+                window.contains("GIT_OPTIONAL_LOCKS"),
+                "src/proc.rs:{} missing GIT_OPTIONAL_LOCKS:\n{window}",
+                i + 1
+            );
+            assert!(
+                window.contains("GIT_CONFIG_NOSYSTEM"),
+                "src/proc.rs:{} missing GIT_CONFIG_NOSYSTEM:\n{window}",
+                i + 1
+            );
+            assert!(
+                window.contains("GIT_CONFIG_GLOBAL"),
+                "src/proc.rs:{} missing GIT_CONFIG_GLOBAL:\n{window}",
+                i + 1
+            );
+            assert!(
+                window.contains("configure_no_window"),
+                "src/proc.rs:{} missing configure_no_window:\n{window}",
+                i + 1
+            );
         }
-        assert!(found >= 1, "expected at least one git spawn in {rel}");
+    }
+    assert!(found >= 1, "expected git_command in src/proc.rs");
+
+    for rel in [
+        "src/fresh.rs",
+        "src/layout.rs",
+        "src/api.rs",
+        "src/scope_git.rs",
+        "src/hot_files.rs",
+        "src/warm.rs",
+    ] {
+        let text = fs::read_to_string(manifest.join(rel)).unwrap();
+        assert!(
+            !text.contains("Command::new(\"git\")"),
+            "{rel} should route git through crate::proc::git_command"
+        );
+        assert!(
+            text.contains("crate::proc::git_command"),
+            "expected crate::proc::git_command call in {rel}"
+        );
     }
 }
 

@@ -87,11 +87,20 @@ fn at_or_after(stamp: (u32, u32), written: (u32, u32)) -> bool {
     }
 }
 
+/// Hard cap on `.git/index` size read into memory (128 MiB).
+const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+/// Upper bound on upfront `HashMap::with_capacity` pre-allocation from untrusted index headers.
+const MAX_PREALLOC_ENTRIES: usize = 65_536;
+
 impl GitIndex {
     pub(crate) fn read(checkout: &Path) -> Option<GitIndex> {
         let dir = git_dir(checkout)?;
         let path = dir.join("index");
-        let written = mtime_of(&fs::metadata(&path).ok()?)?;
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() > MAX_INDEX_BYTES {
+            return None;
+        }
+        let written = mtime_of(&meta)?;
         let data = fs::read(&path).ok()?;
         GitIndex::parse(&data, oid_len(&dir), written)
     }
@@ -116,19 +125,29 @@ impl GitIndex {
             return None;
         }
         let count = be32(data, 8)? as usize;
-        let mut entries = HashMap::with_capacity(count);
-        let mut pos = 12;
+        let min_entry_bytes = 40usize.checked_add(oid_len)?.checked_add(4)?;
+        let max_possible = data.len().saturating_sub(12) / min_entry_bytes;
+        if count > max_possible {
+            return None;
+        }
+        let mut entries = HashMap::with_capacity(count.min(MAX_PREALLOC_ENTRIES));
+        let mut pos = 12usize;
         for _ in 0..count {
-            let mtime = (be32(data, pos + 8)?, be32(data, pos + 12)?);
-            let size = be32(data, pos + 36)?;
-            let oid = data.get(pos + 40..pos + 40 + oid_len)?.to_vec();
-            let flags = be16(data, pos + 40 + oid_len)?;
-            let mut name_at = pos + 40 + oid_len + 2;
+            let mtime = (
+                be32(data, pos.checked_add(8)?)?,
+                be32(data, pos.checked_add(12)?)?,
+            );
+            let size = be32(data, pos.checked_add(36)?)?;
+            let oid_start = pos.checked_add(40)?;
+            let oid_end = oid_start.checked_add(oid_len)?;
+            let oid = data.get(oid_start..oid_end)?.to_vec();
+            let flags = be16(data, oid_end)?;
+            let mut name_at = oid_end.checked_add(2)?;
             if flags & 0x4000 != 0 {
                 if version < 3 {
                     return None;
                 }
-                name_at += 2;
+                name_at = name_at.checked_add(2)?;
             }
             let short = (flags & 0x0fff) as usize;
             let name_len = if short < 0x0fff {
@@ -136,13 +155,19 @@ impl GitIndex {
             } else {
                 data.get(name_at..)?.iter().position(|b| *b == 0)?
             };
-            let name = std::str::from_utf8(data.get(name_at..name_at + name_len)?).ok()?;
+            let name_end = name_at.checked_add(name_len)?;
+            let name = std::str::from_utf8(data.get(name_at..name_end)?).ok()?;
             let stage = (flags >> 12) & 0x3;
             if stage == 0 {
                 entries.insert(name.to_string(), Entry { mtime, size, oid });
             }
             // On-disk entries are NUL-padded to a multiple of 8 bytes, with at least one NUL.
-            pos += (name_at - pos + name_len + 8) & !7;
+            let step = name_at
+                .checked_sub(pos)?
+                .checked_add(name_len)?
+                .checked_add(8)?
+                & !7;
+            pos = pos.checked_add(step)?;
         }
         Some(GitIndex { entries, written })
     }

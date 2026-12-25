@@ -1,43 +1,121 @@
 //! `wikifier ready --json`: one line saying whether the map can answer, for the harness and
-//! for an agent that wants to know before it asks. It reads counters, one small status file
-//! and git's HEAD, and stats the mapped files. A map that is behind
-//! the last commit, or one with files edited on disk since it was made, is ready: every
-//! reading tool brings it up to date before it answers, so nothing has to be done by hand
-//! (`fresh.rs`). The line says so, in whole clauses, so a reader is not told the counts are
-//! current when they are not. The disk check is a walk and a stat per mapped file.
+//! for an agent that wants to know before it asks. Emits the canonical 5-state `health`
+//! (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`) via `velum::health::HealthState`
+//! alongside existing readiness fields (`ready == health.is_ready()`), and never emits
+//! `PASS` as a health state.
 
 use std::path::Path;
 
 use crate::api::VERSION;
 use crate::fresh::{self, Verdict};
 use crate::jsonutil::Json;
+use crate::root_guard::{self, root_error_type};
 use crate::scope;
+use crate::velum::health::{HealthState, ReadyEnvelope};
+use crate::velum::root::RootError;
 
 /// The most characters a summary may take. Longer clauses are dropped, never cut.
 const SUMMARY_CAP: usize = 158;
 
-/// The readiness answer for `root`. `state` is `ready`, `empty` or `damaged`. A map that is
-/// behind a commit is `ready` and says that the next lookup refreshes it.
+/// Formats a refused project root (`$HOME`, filesystem root, unsafe path) as a `ReadyEnvelope`
+/// JSON error with `health: "ERROR"` and `ready: false`.
+pub fn refused_json(err: &RootError) -> Json {
+    let summary = err.to_string();
+    let env = ReadyEnvelope::new("wikifier", VERSION, HealthState::Error, summary.clone())
+        .with_state("error")
+        .with_fix("pass --project-root <git-repo> or --allow-home-root");
+    let mut out = crate::mcp_compact::velum_to_json(env.to_json());
+    out.insert("success", Json::Bool(false));
+    out.insert("error", Json::String(summary));
+    out.insert("error_type", Json::String(root_error_type(err).into()));
+    out
+}
+
+/// The readiness answer for `root`, enforcing `$HOME` and filesystem-root refusal.
 pub fn ready(root: &Path) -> Json {
+    ready_with_options(root, false)
+}
+
+/// The readiness answer for `root`. `health` is strictly one of the 5 `HealthState` values
+/// (`UNINDEXED`, `INDEXING`, `READY_EMPTY`, `READY`, `ERROR`) and `ready == health.is_ready()`.
+pub fn ready_with_options(root: &Path, allow_home_root: bool) -> Json {
+    let resolved = match root_guard::resolve_project_root(root, allow_home_root) {
+        Ok(res) => res.root,
+        Err(err) => return refused_json(&err),
+    };
+    if !resolved.is_dir() {
+        let msg = format!("project root does not exist: {}", resolved.display());
+        let env = ReadyEnvelope::new("wikifier", VERSION, HealthState::Error, msg.clone())
+            .with_state("error")
+            .with_fix("pass --project-root <existing-directory>");
+        let mut out = crate::mcp_compact::velum_to_json(env.to_json());
+        out.insert("success", Json::Bool(false));
+        out.insert("error", Json::String(msg));
+        out.insert("error_type", Json::String("ProjectRootError".into()));
+        return out;
+    }
+
     // The disabled set decides which tools the fix may name (C3).
     let _ = crate::mcp::configure();
     let update = crate::hints::call("update_maps", "", "wikifier update-maps");
-    let sc = scope::detect(root);
-    let paths = crate::cache::all_paths(root);
-    let (state, summary, fix): (&str, String, Option<String>) = if sc.container {
+
+    if let Some(job) = crate::warm::active_indexing_job(&resolved) {
+        let summary = fit(vec![
+            (
+                0,
+                format!("indexing in progress ({}: {})", job.job_id, job.progress),
+            ),
+            (
+                1,
+                "reads wait briefly or return indexing progress".to_string(),
+            ),
+        ]);
+        let env = ReadyEnvelope::new("wikifier", VERSION, HealthState::Indexing, summary)
+            .with_state("indexing");
+        debug_assert!(env.is_consistent());
+        let mut out = crate::mcp_compact::velum_to_json(env.to_json());
+        out.insert("success", Json::Bool(true));
+        out.insert("job_id", Json::String(job.job_id));
+        return out;
+    }
+
+    if let Err(msg) = crate::cache::check_store_integrity(&resolved) {
+        let env = ReadyEnvelope::new("wikifier", VERSION, HealthState::Error, msg.clone())
+            .with_state("error")
+            .with_fix("inspect or repair corrupt store files before rebuilding");
+        debug_assert!(env.is_consistent());
+        let mut out = crate::mcp_compact::velum_to_json(env.to_json());
+        out.insert("success", Json::Bool(false));
+        out.insert("error", Json::String(msg));
+        out.insert("error_type", Json::String("CorruptStoreError".into()));
+        return out;
+    }
+
+    let sc = scope::detect(&resolved);
+    let paths = crate::cache::all_paths(&resolved);
+    let built_empty = paths.is_empty()
+        && crate::maps_out::read_status(&resolved)
+            .get("map_complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+    let (health, state, summary, fix): (HealthState, &str, String, Option<String>) = if sc.container
+    {
         // A folder of projects is not refused: a lookup whose file path starts with a
         // project's folder, or that passes project_root, answers for that project.
         let first = sc.child_sample.first().cloned().unwrap_or_default();
         (
-            "ready",
-            format!(
-                "a folder of {} projects, not one: a lookup answers for the project its file path starts with ({first}/...) or its project_root names",
-                sc.child_count
-            ),
-            None,
-        )
+                HealthState::Ready,
+                "ready",
+                format!(
+                    "a folder of {} projects, not one: a lookup answers for the project its file path starts with ({first}/...) or its project_root names",
+                    sc.child_count
+                ),
+                None,
+            )
     } else if !sc.missing_dirs.is_empty() {
         (
+            HealthState::Error,
             "damaged",
             list_clause(
                 "map_paths.txt names folders that do not exist: ",
@@ -46,8 +124,22 @@ pub fn ready(root: &Path) -> Json {
             ),
             Some("edit map_paths.txt (one existing folder per line)".to_string()),
         )
+    } else if built_empty {
+        (
+            HealthState::ReadyEmpty,
+            "ready_empty",
+            fit(vec![
+                (
+                    0,
+                    "map built, 0 parseable source files in scope".to_string(),
+                ),
+                (1, format!("scope: {}", scope_text(&sc))),
+            ]),
+            None,
+        )
     } else if paths.is_empty() {
         (
+            HealthState::Unindexed,
             "empty",
             fit(vec![
                 (
@@ -59,15 +151,15 @@ pub fn ready(root: &Path) -> Json {
             Some(update),
         )
     } else {
-        let edges = crate::cache::edges(root).len();
+        let edges = crate::cache::edges(&resolved).len();
         let counts = format!("{} files mapped, {edges} edges", paths.len());
-        let behind = matches!(fresh::check(root, Some(&sc)), Verdict::Behind);
+        let behind = matches!(fresh::check(&resolved, Some(&sc)), Verdict::Behind);
         let behind_text = "behind the last commit, the next lookup refreshes it".to_string();
         // Files edited, added or removed since the map was made, committed or not.
         let on_disk = if behind {
             None
         } else {
-            fresh::disk_changes(root).filter(|found| found.total() > 0)
+            fresh::disk_changes(&resolved).filter(|found| found.total() > 0)
         };
         let disk_text = on_disk.map(|found| {
             format!(
@@ -110,7 +202,7 @@ pub fn ready(root: &Path) -> Json {
         }
         clauses.push((
             3,
-            if crate::layout::opted_in(root) {
+            if crate::layout::opted_in(&resolved) {
                 "documents written"
             } else {
                 "map built for lookups only"
@@ -118,35 +210,35 @@ pub fn ready(root: &Path) -> Json {
             .to_string(),
         ));
         clauses.push((4, format!("scope: {}", scope_text(&sc))));
-        ("ready", fit(clauses), fix)
+        (HealthState::Ready, "ready", fit(clauses), fix)
     };
-    let behind_commits = if paths.is_empty() || sc.container {
-        None
+
+    let has_built_map = (!paths.is_empty() || built_empty) && !sc.container;
+    let behind_commits = if has_built_map {
+        fresh::behind_commits(&resolved)
     } else {
-        fresh::behind_commits(root)
-    };
-    let analysed_at = if paths.is_empty() || sc.container {
         None
-    } else {
-        fresh::analysed_at(root)
     };
-    Json::obj(vec![
-        ("success", Json::Bool(true)),
-        ("tool", Json::String("wikifier".into())),
-        ("version", Json::String(VERSION.into())),
-        ("ready", Json::Bool(state == "ready")),
-        ("state", Json::String(state.into())),
-        ("summary", Json::String(summary)),
-        ("fix", fix.map(Json::String).unwrap_or(Json::Null)),
-        (
-            "behind_commits",
-            behind_commits.map(Json::Int).unwrap_or(Json::Null),
-        ),
-        (
-            "analysed_at",
-            analysed_at.map(Json::String).unwrap_or(Json::Null),
-        ),
-    ])
+    let analysed_at = if has_built_map {
+        fresh::analysed_at(&resolved)
+    } else {
+        None
+    };
+
+    let mut env = ReadyEnvelope::new("wikifier", VERSION, health, summary).with_state(state);
+    if let Some(fix) = fix {
+        env = env.with_fix(fix);
+    }
+    if let Some(behind) = behind_commits.filter(|b| *b >= 0) {
+        env = env.with_behind_commits(behind as u64);
+    }
+    if let Some(at) = analysed_at {
+        env = env.with_analysed_at(at);
+    }
+    debug_assert!(env.is_consistent());
+    let mut out = crate::mcp_compact::velum_to_json(env.to_json());
+    out.insert("success", Json::Bool(true));
+    out
 }
 
 fn scope_text(sc: &scope::Scope) -> String {

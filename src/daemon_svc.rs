@@ -46,13 +46,15 @@ pub fn maps_enabled() -> bool {
 }
 
 pub fn append_log(root: &Path, message: &str) {
-    let _ = fs::create_dir_all(crate::worktree::staging(root));
+    let path = log_path(root);
+    if crate::confinement::ensure_confined_path(root, &path).is_err() {
+        return;
+    }
+    if crate::confinement::confined_create_dir_all(root, &crate::worktree::staging(root)).is_err() {
+        return;
+    }
     let line = format!("[{}] {message}\n", stamp());
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path(root))
-    {
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -79,8 +81,7 @@ pub fn write_heartbeat(root: &Path, event: &str, ok: bool, detail: &str) {
         ("consecutive_failures", Json::Int(streak)),
         ("project_root", Json::String(root.display().to_string())),
     ]);
-    let _ = fs::create_dir_all(crate::worktree::staging(root));
-    let _ = fs::write(path, format!("{body}\n"));
+    let _ = crate::confinement::confined_write(root, &path, format!("{body}\n").as_bytes());
     if streak >= 5 {
         append_log(
             root,
@@ -182,11 +183,13 @@ fn install_windows(root: &Path, exe: &Path) -> Json {
         exe.display(),
         root.display()
     );
-    let output = std::process::Command::new("schtasks")
-        .args([
-            "/Create", "/F", "/TN", "Wikifier", "/SC", "ONLOGON", "/TR", &task,
-        ])
-        .output();
+    let mut cmd = std::process::Command::new("schtasks");
+    cmd.args([
+        "/Create", "/F", "/TN", "Wikifier", "/SC", "ONLOGON", "/TR", &task,
+    ])
+    .stdin(std::process::Stdio::null());
+    crate::proc::configure_no_window(&mut cmd);
+    let output = cmd.output();
     match output {
         Ok(out) if out.status.success() => ok("windows", "Task Scheduler task Wikifier", &task),
         Ok(out) => fail(&format!(
@@ -199,9 +202,11 @@ fn install_windows(root: &Path, exe: &Path) -> Json {
 }
 
 fn uninstall_windows() -> Json {
-    let output = std::process::Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", "Wikifier"])
-        .output();
+    let mut cmd = std::process::Command::new("schtasks");
+    cmd.args(["/Delete", "/F", "/TN", "Wikifier"])
+        .stdin(std::process::Stdio::null());
+    crate::proc::configure_no_window(&mut cmd);
+    let output = cmd.output();
     match output {
         Ok(out) if out.status.success() => {
             ok("windows", "removed Task Scheduler task Wikifier", "")

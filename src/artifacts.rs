@@ -1,10 +1,13 @@
 //! Read health, journal, pending, and path-list files written by earlier releases as they are.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+pub use crate::journal_io::{
+    append_journal, append_journal_many, journal_path, parse_journal, read_journal,
+    read_journal_checked, JournalEntry, JournalWrite,
+};
 use crate::jsonutil::Json;
-use crate::timeutil::{date_parts, local_stamp};
 
 #[derive(Clone, Debug)]
 pub struct HealthRow {
@@ -111,23 +114,49 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn read_health(root: &Path) -> Vec<HealthRow> {
-    let json_path = crate::worktree::state(root, "file_health.json");
-    if json_path.is_file() {
-        if let Some(rows) = read_health_json(&json_path) {
-            if !rows.is_empty() {
-                return rows;
-            }
-        }
-    }
-    read_health_md(&crate::worktree::state(root, "file_health.md"))
+    read_health_checked(root).unwrap_or_default()
 }
 
-fn read_health_json(path: &Path) -> Option<Vec<HealthRow>> {
-    let text = fs::read_to_string(path).ok()?;
-    let json = crate::jsonutil::parse(&text).ok()?;
-    let entries = json.get("entries")?.as_object()?;
+/// Reads project health rows, distinguishing `NotFound` (missing `file_health.json`, which
+/// falls back to `file_health.md`) from I/O, UTF-8, NUL, JSON, or schema corruption (`Err`).
+pub fn read_health_checked(root: &Path) -> Result<Vec<HealthRow>, String> {
+    let json_path = crate::worktree::state(root, "file_health.json");
+    match read_health_json_checked(&json_path)? {
+        Some(rows) if !rows.is_empty() => Ok(rows),
+        Some(_) | None => read_health_md_checked(&crate::worktree::state(root, "file_health.md")),
+    }
+}
+
+fn read_health_json_checked(path: &Path) -> Result<Option<Vec<HealthRow>>, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if bytes.contains(&0) {
+        return Err(format!(
+            "corrupt file_health.json (NUL byte): {}",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("corrupt UTF-8 in {}: {e}", path.display()))?;
+    let json = crate::jsonutil::parse(text)
+        .map_err(|e| format!("corrupt JSON in {}: {e}", path.display()))?;
+    let Some(entries) = json.get("entries").and_then(|e| e.as_object()) else {
+        return Err(format!(
+            "corrupt schema in {}: missing 'entries' object",
+            path.display()
+        ));
+    };
     let mut rows = Vec::new();
     for (file, ent) in entries {
+        if ent.as_object().is_none() {
+            return Err(format!(
+                "corrupt entry '{file}' in {}: expected object",
+                path.display()
+            ));
+        }
         let mut row = HealthRow::new(
             file.clone(),
             ent.get("status").and_then(|s| s.as_str()).unwrap_or(""),
@@ -157,11 +186,23 @@ fn read_health_json(path: &Path) -> Option<Vec<HealthRow>> {
         rows.push(row);
     }
     rows.sort_by(|a, b| a.file.cmp(&b.file));
-    Some(rows)
+    Ok(Some(rows))
 }
 
-fn read_health_md(path: &Path) -> Vec<HealthRow> {
-    let text = fs::read_to_string(path).unwrap_or_default();
+fn read_health_md_checked(path: &Path) -> Result<Vec<HealthRow>, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if bytes.contains(&0) {
+        return Err(format!(
+            "corrupt file_health.md (NUL byte): {}",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("corrupt UTF-8 in {}: {e}", path.display()))?;
     let mut rows = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -180,40 +221,10 @@ fn read_health_md(path: &Path) -> Vec<HealthRow> {
             cells[0], cells[1], cells[2], cells[3], "", "",
         ));
     }
-    rows
+    Ok(rows)
 }
 
 pub fn write_health(root: &Path, rows: &[HealthRow]) -> Result<(), String> {
-    let mut entries = Vec::new();
-    for row in rows {
-        let mut obj = Vec::new();
-        obj.push(("status".into(), Json::String(row.status.clone())));
-        obj.push((
-            "last_updated".into(),
-            Json::String(row.last_updated.clone()),
-        ));
-        obj.push(("reason".into(), Json::String(row.reason.clone())));
-        if !row.source_hash.is_empty() {
-            obj.push((
-                "source_content_hash".into(),
-                Json::String(row.source_hash.clone()),
-            ));
-        }
-        if !row.verification.is_empty() {
-            obj.push((
-                "verification".into(),
-                Json::String(row.verification.clone()),
-            ));
-        }
-        entries.push((row.file.clone(), Json::from_pairs(obj)));
-    }
-    let body = Json::obj(vec![
-        ("version", Json::Int(2)),
-        ("last_updated", Json::String(local_stamp())),
-        ("entries", Json::from_pairs(entries)),
-    ]);
-    // last_updated inside body uses now, which changes bytes. Callers that need stability pass rows only.
-    let _ = body;
     let stable = Json::obj(vec![
         ("version", Json::Int(2)),
         (
@@ -268,7 +279,8 @@ pub fn write_health(root: &Path, rows: &[HealthRow]) -> Result<(), String> {
             ),
         ),
     ]);
-    write_durable(
+    crate::confinement::confined_atomic_write(
+        root,
         &crate::worktree::state_write(root, "file_health.json"),
         stable.to_string().as_bytes(),
     )?;
@@ -284,7 +296,8 @@ pub fn write_health(root: &Path, rows: &[HealthRow]) -> Result<(), String> {
             row.reason.replace('|', "/")
         ));
     }
-    write_durable(
+    crate::confinement::confined_atomic_write(
+        root,
         &crate::worktree::state_write(root, "file_health.md"),
         md.as_bytes(),
     )?;
@@ -292,195 +305,13 @@ pub fn write_health(root: &Path, rows: &[HealthRow]) -> Result<(), String> {
 }
 
 pub fn upsert_health_row(root: &Path, row: HealthRow) -> Result<(), String> {
-    let mut rows = read_health(root);
+    let mut rows = read_health_checked(root)?;
     if let Some(existing) = rows.iter_mut().find(|r| r.file == row.file) {
         *existing = row;
     } else {
         rows.push(row);
     }
     write_health(root, &rows)
-}
-
-#[derive(Clone, Debug)]
-pub struct JournalEntry {
-    pub stamp: String,
-    pub action: String,
-    pub file: String,
-    pub reason: String,
-}
-
-pub fn journal_path(root: &Path, stamp: &str) -> PathBuf {
-    let (y, m, d) = date_parts(stamp).unwrap_or(("1970".into(), "01".into(), "01".into()));
-    crate::layout::path(root, "journal")
-        .join(y)
-        .join(m)
-        .join(format!("{d}.md"))
-}
-
-pub fn read_journal(root: &Path, date: Option<&str>) -> Vec<JournalEntry> {
-    let mut files = Vec::new();
-    if let Some(date) = date {
-        if let Some((y, m, d)) = date_parts(&format!("{date} 00:00:00")) {
-            files.push(
-                crate::worktree::state(root, "journal")
-                    .join(y)
-                    .join(m)
-                    .join(format!("{d}.md")),
-            );
-        }
-    } else if let Ok(years) = fs::read_dir(crate::worktree::state(root, "journal")) {
-        for y in years.flatten() {
-            if let Ok(months) = fs::read_dir(y.path()) {
-                for m in months.flatten() {
-                    if let Ok(days) = fs::read_dir(m.path()) {
-                        for d in days.flatten() {
-                            if d.path().extension().and_then(|s| s.to_str()) == Some("md") {
-                                files.push(d.path());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    files.sort();
-    let mut out = Vec::new();
-    for f in files {
-        out.extend(parse_journal(&fs::read_to_string(&f).unwrap_or_default()));
-    }
-    out
-}
-
-pub fn parse_journal(text: &str) -> Vec<JournalEntry> {
-    let mut out = Vec::new();
-    let mut cur: Option<JournalEntry> = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("## [") {
-            if let Some(entry) = cur.take() {
-                out.push(entry);
-            }
-            if let Some(end) = rest.find(']') {
-                let stamp = rest[..end].trim().to_string();
-                let action = rest[end + 1..].trim().to_string();
-                cur = Some(JournalEntry {
-                    stamp,
-                    action,
-                    file: String::new(),
-                    reason: String::new(),
-                });
-            }
-        } else if let Some(entry) = cur.as_mut() {
-            if let Some(v) = line.strip_prefix("**File:**") {
-                entry.file = v.trim().to_string();
-            } else if let Some(v) = line.strip_prefix("**Reason:**") {
-                entry.reason = v.trim().to_string();
-            }
-        }
-    }
-    if let Some(entry) = cur {
-        out.push(entry);
-    }
-    out
-}
-
-pub struct JournalWrite {
-    pub stamp: String,
-    pub journaled: bool,
-}
-
-pub fn append_journal(
-    root: &Path,
-    action: &str,
-    file: &str,
-    reason: &str,
-) -> Result<JournalWrite, String> {
-    let stamp = local_stamp();
-    // The journal records main's history. A worktree answer does not add to it.
-    if crate::worktree::is_overlay(root) {
-        return Ok(JournalWrite {
-            stamp,
-            journaled: false,
-        });
-    }
-    let path = journal_path(root, &stamp);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    if journal_duplicate(&existing, action, file, reason, &stamp) {
-        return Ok(JournalWrite {
-            stamp,
-            journaled: false,
-        });
-    }
-    let block = format!("## [{stamp}] {action}\n**File:** {file}\n**Reason:** {reason}\n\n");
-    let mut body = existing;
-    body.push_str(&block);
-    write_durable(&path, body.as_bytes())?;
-    Ok(JournalWrite {
-        stamp,
-        journaled: true,
-    })
-}
-
-/// Append several `(file, reason)` entries under one action with one durable write.
-/// `check-changes` on a tree with many drifted files used to rewrite and sync the day's
-/// journal once per file (151 times, about 8 seconds, on a large Rust workspace). Same duplicate rule as
-/// [`append_journal`]. Returns how many entries were written.
-pub fn append_journal_many(
-    root: &Path,
-    action: &str,
-    entries: &[(String, String)],
-) -> Result<usize, String> {
-    if entries.is_empty() || crate::worktree::is_overlay(root) {
-        return Ok(0);
-    }
-    let stamp = local_stamp();
-    let path = journal_path(root, &stamp);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut body = fs::read_to_string(&path).unwrap_or_default();
-    let mut written = 0;
-    for (file, reason) in entries {
-        if journal_duplicate(&body, action, file, reason, &stamp) {
-            continue;
-        }
-        body.push_str(&format!(
-            "## [{stamp}] {action}\n**File:** {file}\n**Reason:** {reason}\n\n"
-        ));
-        written += 1;
-    }
-    if written > 0 {
-        write_durable(&path, body.as_bytes())?;
-    }
-    Ok(written)
-}
-
-fn journal_duplicate(existing: &str, action: &str, file: &str, reason: &str, stamp: &str) -> bool {
-    let Some(now) = stamp_key(stamp) else {
-        return false;
-    };
-    parse_journal(existing).iter().rev().any(|entry| {
-        entry.action == action
-            && entry.file == file
-            && entry.reason == reason
-            && stamp_key(&entry.stamp).is_some_and(|prev| now.saturating_sub(prev) <= 120)
-    })
-}
-
-fn stamp_key(stamp: &str) -> Option<i64> {
-    if stamp.len() < 19 {
-        return None;
-    }
-    let n = |i: usize, j: usize| stamp.get(i..j)?.parse::<i64>().ok();
-    let y = n(0, 4)?;
-    let mo = n(5, 7)?;
-    let d = n(8, 10)?;
-    let h = n(11, 13)?;
-    let mi = n(14, 16)?;
-    let s = n(17, 19)?;
-    Some((((y * 366 + mo * 31 + d) * 24 + h) * 60 + mi) * 60 + s)
 }
 
 fn symbols_field(value: Option<&Json>) -> String {

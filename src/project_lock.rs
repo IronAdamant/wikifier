@@ -2,7 +2,7 @@
 //! Re-entrant on the same thread. Taken before the cache `wk.lock`.
 
 use std::cell::Cell;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,11 +45,11 @@ impl ProjectLock {
             return Ok(ProjectLock { path: None });
         }
         let dir = crate::worktree::staging(root);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::confinement::confined_create_dir_all(root, &dir)?;
         let path = dir.join(".lock");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match crate::confinement::confined_create_new(root, &path) {
                 Ok(mut file) => {
                     let stamp = SystemTime::now()
                         .duration_since(UNIX_EPOCH)

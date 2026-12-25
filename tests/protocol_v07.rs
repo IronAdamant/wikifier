@@ -535,7 +535,22 @@ fn serve_loop_serves_the_dashboard_files_and_shuts_down() {
         "GET /library.md HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
     );
     assert!(library.contains("# map"), "{library}");
-    let stopped = http_exchange(port, "POST /__wikifier/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    // Unauthenticated POST shutdown must be rejected (WK-P2-5 CSRF protection).
+    let unauth = http_exchange(
+        port,
+        "POST /__wikifier/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(unauth.contains("403 Forbidden"), "{unauth}");
+    let token = fs::read_to_string(root.join(".wikifier_staging/serve.token"))
+        .expect("serve.token")
+        .trim()
+        .to_string();
+    let stopped = http_exchange(
+        port,
+        &format!(
+            "POST /__wikifier/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wikifier-Token: {token}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
     assert!(stopped.contains("ok"), "{stopped}");
     let finished = handle.join().expect("serve thread");
     assert_eq!(

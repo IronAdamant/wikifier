@@ -3,7 +3,7 @@
 //! A crash leaves `commit.pending` so the next open rebuilds `by_dst` from `by_src`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,11 +38,11 @@ impl Drop for LockGuard {
 impl LockGuard {
     pub(crate) fn acquire(root: &Path) -> Result<Self, String> {
         let dir = cache::cache_root(root);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::confinement::confined_create_dir_all(root, &dir)?;
         let path = dir.join("wk.lock");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match crate::confinement::confined_create_new(root, &path) {
                 Ok(mut file) => {
                     let stamp = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -128,7 +128,7 @@ impl Session {
         if cache::commit_pending_path(root).is_file() {
             rebuild_locked(root)?;
         }
-        let (rows, rewrite_index) = load_rows(root);
+        let (rows, rewrite_index) = load_rows_checked(root)?;
         let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (rel, row) in &rows {
             for dst in &row.dsts {
@@ -343,7 +343,8 @@ impl Session {
         }
         let mut sizes = std::mem::take(&mut self.sizes);
         let gen = read_generation(&self.root).saturating_add(1);
-        cache::atomic_write(
+        crate::confinement::confined_atomic_write(
+            &self.root,
             &cache::commit_pending_path(&self.root),
             format!("{gen}\n").as_bytes(),
         )?;
@@ -421,6 +422,7 @@ impl Session {
                 body.to_string().into_bytes(),
             ));
         }
+        crate::confinement::ensure_confined_path(&self.root, &cache::cache_root(&self.root))?;
         cache::write_derived_all(&forward)?;
         let mut reverse: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         for dst in &self.dirty_dst {
@@ -437,17 +439,27 @@ impl Session {
                 reverse.push((path, bytes));
             }
         }
+        crate::confinement::ensure_confined_path(&self.root, &cache::cache_root(&self.root))?;
         cache::write_derived_all(&reverse)?;
         save_index(&self.root, &self.rows)?;
         save_sizes(&self.root, &sizes)?;
-        cache::atomic_write(
+        crate::confinement::confined_atomic_write(
+            &self.root,
             &cache::generation_path(&self.root),
             format!("{gen}\n").as_bytes(),
         )?;
         let _ = fs::remove_file(cache::commit_pending_path(&self.root));
-        cache::atomic_write(&cache::names_marker(&self.root), b"fnv1a64\n")?;
+        crate::confinement::confined_atomic_write(
+            &self.root,
+            &cache::names_marker(&self.root),
+            b"fnv1a64\n",
+        )?;
         if self.parser_due.is_empty() && !parser_current(&self.root) {
-            cache::atomic_write(&cache::parser_marker(&self.root), cache::PARSER_STAMP)?;
+            crate::confinement::confined_atomic_write(
+                &self.root,
+                &cache::parser_marker(&self.root),
+                cache::PARSER_STAMP,
+            )?;
         }
         Ok(())
     }
@@ -497,7 +509,7 @@ fn save_sizes(root: &Path, sizes: &Sizes) -> Result<(), String> {
     for ((kind, rel), len) in sizes {
         body.push_str(&format!("{kind}\t{len}\t{rel}\n"));
     }
-    cache::atomic_write(&sizes_path(root), body.as_bytes())
+    crate::confinement::confined_atomic_write(root, &sizes_path(root), body.as_bytes())
 }
 
 /// File name to byte length for one cache directory, from a single listing.
@@ -629,13 +641,31 @@ fn parse_dsts(raw: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn index_record_lines_checked(root: &Path) -> Result<Option<Vec<String>>, String> {
+    let path = cache::index_file(root);
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if bytes.contains(&0) {
+        return Err(format!("corrupt index.tsv (NUL byte): {}", path.display()));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("corrupt UTF-8 in {}: {e}", path.display()))?;
+    Ok(Some(
+        text.lines()
+            .map(|line| line.trim_end_matches('\r').trim_start().to_string())
+            .filter(|line| !line.is_empty())
+            .collect(),
+    ))
+}
+
 fn index_record_lines(root: &Path) -> Vec<String> {
-    fs::read_to_string(cache::index_file(root))
+    index_record_lines_checked(root)
+        .ok()
+        .flatten()
         .unwrap_or_default()
-        .lines()
-        .map(|line| line.trim_end_matches('\r').trim_start().to_string())
-        .filter(|line| !line.is_empty())
-        .collect()
 }
 
 /// Each indexed file with its resolved targets, or `None` for a row from before targets
@@ -654,17 +684,50 @@ pub(crate) fn index_targets(root: &Path) -> Vec<(String, Option<BTreeSet<String>
         .collect()
 }
 
-fn load_rows(root: &Path) -> (BTreeMap<String, Row>, bool) {
+/// Validates `index.tsv` syntax/UTF-8 fail-closed without exposing private `Row` internals.
+pub(crate) fn validate_index_rows(root: &Path) -> Result<(), String> {
+    let _ = load_rows_checked(root)?;
+    Ok(())
+}
+
+/// Loads `index.tsv`, distinguishing `NotFound` (`Ok(empty)`) from UTF-8, NUL, or TSV
+/// schema corruption (`Err`) so callers fail closed instead of wiping corrupt state.
+fn load_rows_checked(root: &Path) -> Result<(BTreeMap<String, Row>, bool), String> {
+    let Some(lines) = index_record_lines_checked(root)? else {
+        return Ok((BTreeMap::new(), false));
+    };
     let mut map = BTreeMap::new();
     let mut upgrade = false;
-    for line in index_record_lines(root) {
+    for (idx, line) in lines.into_iter().enumerate() {
         let mut parts = line.split('\t');
         let rel = parts.next().unwrap_or("").to_string();
         if rel.is_empty() {
-            continue;
+            return Err(format!("corrupt index.tsv row {}: empty path", idx + 1));
         }
-        let mtime_ns = parts.next().unwrap_or("0").parse().unwrap_or(0);
-        let size = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let Some(mtime_raw) = parts.next() else {
+            return Err(format!(
+                "corrupt index.tsv row {}: missing mtime column",
+                idx + 1
+            ));
+        };
+        let Some(size_raw) = parts.next() else {
+            return Err(format!(
+                "corrupt index.tsv row {}: missing size column",
+                idx + 1
+            ));
+        };
+        let mtime_ns = mtime_raw.parse::<u128>().map_err(|_| {
+            format!(
+                "corrupt index.tsv row {}: invalid mtime '{mtime_raw}'",
+                idx + 1
+            )
+        })?;
+        let size = size_raw.parse::<u64>().map_err(|_| {
+            format!(
+                "corrupt index.tsv row {}: invalid size '{size_raw}'",
+                idx + 1
+            )
+        })?;
         let hash = parts.next().unwrap_or("").to_string();
         let dsts = match parts.next() {
             Some(raw) => parse_dsts(raw),
@@ -687,7 +750,11 @@ fn load_rows(root: &Path) -> (BTreeMap<String, Row>, bool) {
             },
         );
     }
-    (map, upgrade)
+    Ok((map, upgrade))
+}
+
+fn load_rows(root: &Path) -> (BTreeMap<String, Row>, bool) {
+    load_rows_checked(root).unwrap_or_default()
 }
 
 fn save_index(root: &Path, rows: &BTreeMap<String, Row>) -> Result<(), String> {
@@ -705,8 +772,8 @@ fn save_index(root: &Path, rows: &BTreeMap<String, Row>) -> Result<(), String> {
         paths.push_str(&row.rel);
         paths.push('\n');
     }
-    cache::atomic_write(&cache::index_file(root), body.as_bytes())?;
-    cache::atomic_write(&cache::paths_file(root), paths.as_bytes())?;
+    crate::confinement::confined_atomic_write(root, &cache::index_file(root), body.as_bytes())?;
+    crate::confinement::confined_atomic_write(root, &cache::paths_file(root), paths.as_bytes())?;
     Ok(())
 }
 
@@ -762,7 +829,7 @@ fn migrate_legacy(root: &Path) -> Result<(), String> {
             }
         }
     }
-    cache::atomic_write(&cache::names_marker(root), b"fnv1a64\n")
+    crate::confinement::confined_atomic_write(root, &cache::names_marker(root), b"fnv1a64\n")
 }
 
 fn percent_decode(text: &str) -> String {
@@ -941,6 +1008,7 @@ fn rebuild_locked(root: &Path) -> Result<(), String> {
             )
         })
         .collect();
+    crate::confinement::ensure_confined_path(root, &cache::cache_root(root))?;
     cache::write_derived_all(&reverse)?;
     let mut rows = BTreeMap::new();
     for (rel, dsts) in &forward {
@@ -958,8 +1026,12 @@ fn rebuild_locked(root: &Path) -> Result<(), String> {
     }
     save_index(root, &rows)?;
     let gen = read_generation(root).saturating_add(1);
-    cache::atomic_write(&cache::generation_path(root), format!("{gen}\n").as_bytes())?;
+    crate::confinement::confined_atomic_write(
+        root,
+        &cache::generation_path(root),
+        format!("{gen}\n").as_bytes(),
+    )?;
     let _ = fs::remove_file(cache::commit_pending_path(root));
-    cache::atomic_write(&cache::names_marker(root), b"fnv1a64\n")?;
+    crate::confinement::confined_atomic_write(root, &cache::names_marker(root), b"fnv1a64\n")?;
     Ok(())
 }

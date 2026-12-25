@@ -116,11 +116,27 @@ fn is_leap(y: i32) -> bool {
 pub fn date_parts(stamp: &str) -> Option<(String, String, String)> {
     let date = stamp.split(' ').next()?;
     let mut p = date.split('-');
-    Some((
-        p.next()?.to_string(),
-        p.next()?.to_string(),
-        p.next()?.to_string(),
-    ))
+    let y = p.next()?;
+    let m = p.next()?;
+    let d = p.next()?;
+    if p.next().is_some() {
+        return None;
+    }
+    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return None;
+    }
+    if !y.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+        || !d.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mv: u32 = m.parse().ok()?;
+    let dv: u32 = d.parse().ok()?;
+    if !(1..=12).contains(&mv) || !(1..=31).contains(&dv) {
+        return None;
+    }
+    Some((y.to_string(), m.to_string(), d.to_string()))
 }
 
 pub fn flush_stdout(text: &str) {

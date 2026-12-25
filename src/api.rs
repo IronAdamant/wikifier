@@ -282,11 +282,22 @@ fn not_in_map(root: &Path, rel: &str) -> Json {
     value
 }
 
+/// Validates that a caller-supplied file path stays strictly within `root` (rejecting
+/// `..` traversal, out-of-root absolute paths, escaping symlinks/junctions, and device paths).
+fn checked_rel_file(root: &Path, file: &str) -> Result<String, Json> {
+    crate::root_guard::validate_repo_file(root, file).map_err(|msg| fail("PathTraversalError", msg))
+}
+
 /// A lookup on a path that is not in the map. `strict` (dependents, dependencies) refuses
 /// any path the map does not hold, even one on disk: an empty dependents list must only
 /// ever mean "mapped, and nothing imports it". A lenient lookup lets a file that exists on
 /// disk through (a new file, a wiki read) and fails only for a path found nowhere.
 fn unknown_file(root: &Path, rel: &str, strict: bool) -> Option<Json> {
+    let clean = match checked_rel_file(root, rel) {
+        Ok(c) => c,
+        Err(err) => return Some(err),
+    };
+    let rel = clean.as_str();
     if rel.is_empty() {
         return Some(fail(
             "ValueError",
@@ -553,6 +564,42 @@ pub fn update_maps_run(root: &Path, run: &MapRun) -> Json {
 /// project that has no Wikifier documents it writes the cache only (see [`layout::opted_in`]).
 fn update_maps_lookup(root: &Path, run: &MapRun) -> Json {
     update_maps_inner(root, run, None, true)
+}
+
+/// Incremental cache warm used by `wikifier warm` / `--warm`: refreshes only files whose
+/// mtime/size or git commit changed when a cache already exists, or builds the lookup-only
+/// cache on first run without writing root docs if the project has not opted in.
+pub(crate) fn warm_refresh_sync(root: &Path, full: bool) -> Json {
+    let run = MapRun {
+        full,
+        quiet: true,
+        directory: None,
+        max_files: None,
+        stream: false,
+    };
+    if !full && !cache::all_paths(root).is_empty() {
+        let behind = matches!(
+            crate::fresh::check(root, None),
+            crate::fresh::Verdict::Behind
+        );
+        if !behind {
+            if let Some(found) = crate::fresh::disk_changes(root)
+                .filter(|found| !found.scope_error && found.total() > 0)
+            {
+                let res = update_maps_inner(root, &run, Some(&found.parse), true);
+                if !crate::layout::opted_in(root) {
+                    let _ = crate::layout::ensure_gitignore(root, INDEX_HTML);
+                }
+                return res;
+            }
+        }
+    }
+    let res = update_maps_lookup(root, &run);
+    if !crate::layout::opted_in(root) && res.get("success").and_then(|v| v.as_bool()) == Some(true)
+    {
+        let _ = crate::layout::ensure_gitignore(root, INDEX_HTML);
+    }
+    res
 }
 
 /// `only`: parse just these files (when they are in scope and new or changed). The walk
@@ -1075,7 +1122,7 @@ fn attach_warning(mut value: Json, warning: Option<String>) -> Json {
 }
 
 fn seed_health_from_map(root: &Path) -> Result<(), String> {
-    let mut rows = artifacts::read_health(root);
+    let mut rows = artifacts::read_health_checked(root)?;
     let known: BTreeSet<String> = rows.iter().map(|r| r.file.clone()).collect();
     let stamp = local_stamp();
     let mut changed = false;
@@ -1128,7 +1175,10 @@ pub fn seed_source_hashes(root: &Path, force: bool, directory: Option<&str>) -> 
         Ok(lock) => lock,
         Err(err) => return err,
     };
-    let mut rows = artifacts::read_health(root);
+    let mut rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let mut seeded = 0i64;
     let mut skipped_has_hash = 0i64;
     let mut skipped_not_green = 0i64;
@@ -1258,7 +1308,10 @@ fn render_dependency_report(
 }
 
 pub fn dependency_report(root: &Path, rel: &str, full: bool) -> Json {
-    let rel = scope::rel_arg(root, rel);
+    let rel = match checked_rel_file(root, rel) {
+        Ok(r) => r,
+        Err(err) => return err,
+    };
     let rel = rel.as_str();
     if rel.is_empty() {
         return empty_file_error();
@@ -1329,7 +1382,10 @@ fn edge_record(edge: &cache::InternalEdge, full: bool, in_cycle: bool) -> Json {
 }
 
 pub fn load_dependents(root: &Path, rel: &str) -> Json {
-    let rel = scope::rel_arg(root, rel);
+    let rel = match checked_rel_file(root, rel) {
+        Ok(r) => r,
+        Err(err) => return err,
+    };
     let rel = rel.as_str();
     if rel.is_empty() {
         return empty_file_error();
@@ -1563,7 +1619,10 @@ pub fn session_bootstrap_with(root: &Path, directory: Option<&str>, all_alerts: 
             .unwrap_or_else(|| Json::obj(vec![]));
         (cache::all_paths(root), card)
     };
-    let mut rows = artifacts::read_health(root);
+    let mut rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     if let Some(dir) = directory
         .map(|d| d.trim_matches('/'))
         .filter(|d| !d.is_empty())
@@ -1677,6 +1736,14 @@ pub fn suggest_next_scoped(root: &Path, directory: Option<&str>) -> Json {
 /// [`crate::drift::LISTED`], alerts on files changed since mark-green first, then by how
 /// far past the limit they are.
 pub fn suggest_next_with(root: &Path, directory: Option<&str>, all_alerts: bool) -> Json {
+    let health_rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut err = fail("CorruptStoreError", e);
+            err.insert("health", Json::String("ERROR".into()));
+            return err;
+        }
+    };
     let scope = scope::detect(root);
     let mut actions = Vec::new();
     if scope.container || !scope.missing_dirs.is_empty() {
@@ -1686,7 +1753,7 @@ pub fn suggest_next_with(root: &Path, directory: Option<&str>, all_alerts: bool)
             ("reason", Json::String("scope risk".into())),
         ]));
     }
-    for row in artifacts::read_health(root) {
+    for row in health_rows {
         if let Some(dir) = directory
             .map(|d| d.trim_matches('/'))
             .filter(|d| !d.is_empty())
@@ -1875,8 +1942,12 @@ fn modularity_summary(root: &Path, alerts: &[crate::drift::Alert], all: bool) ->
 }
 
 pub fn check_changes(root: &Path) -> Json {
+    let early_rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     if crate::ephemeral::is_unopted_empty(root)
-        && artifacts::read_health(root).is_empty()
+        && early_rows.is_empty()
         && scope::read_path_list(root, "monitored_paths.txt").is_empty()
     {
         let scope = scope::detect(root);
@@ -1910,7 +1981,10 @@ pub fn check_changes(root: &Path) -> Json {
             ("files", Json::Array(vec![])),
         ]);
     }
-    let mut rows = artifacts::read_health(root);
+    let mut rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let mut watched: BTreeSet<String> = rows.iter().map(|r| r.file.clone()).collect();
     for rel in cache::all_paths(root) {
         watched.insert(rel);
@@ -2063,7 +2137,8 @@ pub fn check_changes(root: &Path) -> Json {
         for rel in &pending_rels {
             text = crate::pending_line::append_item(&text, rel, crate::pending_line::CHECK_MESSAGE);
         }
-        let _ = artifacts::write_durable(
+        let _ = crate::confinement::confined_atomic_write(
+            root,
             &crate::worktree::state_write(root, "pending_updates.md"),
             text.as_bytes(),
         );
@@ -2110,7 +2185,10 @@ const NOTHING_TRACKED: &str =
     "Nothing to report: no files in the health matrix yet, no modularity alerts.";
 
 pub fn prepare_edit(root: &Path, file: &str) -> Json {
-    let rel = scope::rel_arg(root, file);
+    let rel = match checked_rel_file(root, file) {
+        Ok(r) => r,
+        Err(err) => return err,
+    };
     let rel = rel.as_str();
     if rel.is_empty() {
         return empty_file_error();
@@ -2136,9 +2214,11 @@ pub fn prepare_edit(root: &Path, file: &str) -> Json {
             cache::all_paths(root).iter().any(|p| p == rel),
         )
     };
-    let row = artifacts::read_health(root)
-        .into_iter()
-        .find(|r| r.file == rel);
+    let health_rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
+    let row = health_rows.into_iter().find(|r| r.file == rel);
     let mut value = ok(vec![
         ("file", Json::String(rel.into())),
         (
@@ -2182,7 +2262,7 @@ pub fn prepare_edit(root: &Path, file: &str) -> Json {
         value.insert("in_map", Json::Bool(false));
         value.insert("note", Json::String(not_in_map_note(root, rel)));
     }
-    value
+    crate::fence::defang_json(value)
 }
 
 pub fn record_change(root: &Path, file: &str, reason: &str) -> Json {
@@ -2195,12 +2275,22 @@ pub fn record_change_opts(root: &Path, file: &str, reason: &str, map: bool) -> J
         Ok(lock) => lock,
         Err(err) => return err,
     };
-    let rel = scope::rel_arg(root, file);
+    let rel = match checked_rel_file(root, file) {
+        Ok(r) => r,
+        Err(err) => return err,
+    };
     let rel = rel.as_str();
+    if rel.is_empty() {
+        return empty_file_error();
+    }
     let path = root.join(rel);
     if !path.is_file() {
         return fail("FileNotFound", format!("file does not exist: {rel}"));
     }
+    let prior_rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let written = match artifacts::append_journal(root, "record-change", rel, reason) {
         Ok(written) => written,
         Err(e) => return fail("JournalError", e),
@@ -2210,10 +2300,7 @@ pub fn record_change_opts(root: &Path, file: &str, reason: &str, map: bool) -> J
     if let Some(ranges) = crate::drift::ranges_since_baseline(root, rel) {
         row.changed_lines = ranges;
     }
-    if let Some(old) = artifacts::read_health(root)
-        .into_iter()
-        .find(|r| r.file == rel)
-    {
+    if let Some(old) = prior_rows.into_iter().find(|r| r.file == rel) {
         row.keep_baseline_from(&old);
     }
     if let Err(e) = artifacts::upsert_health_row(root, row) {
@@ -2223,7 +2310,7 @@ pub fn record_change_opts(root: &Path, file: &str, reason: &str, map: bool) -> J
     let text = fs::read_to_string(&pending).unwrap_or_default();
     let text =
         crate::pending_line::append_item(&text, rel, &crate::pending_line::record_message(reason));
-    if artifacts::write_durable(&pending, text.as_bytes()).is_err() {
+    if crate::confinement::confined_atomic_write(root, &pending, text.as_bytes()).is_err() {
         return fail("PendingError", "could not write pending_updates.md");
     }
     let mut reply = ok(vec![
@@ -2248,8 +2335,14 @@ pub fn mark_green(root: &Path, file: &str, reason: &str, force: bool) -> Json {
         Ok(lock) => lock,
         Err(err) => return err,
     };
-    let rel = scope::rel_arg(root, file);
+    let rel = match checked_rel_file(root, file) {
+        Ok(r) => r,
+        Err(err) => return err,
+    };
     let rel = rel.as_str();
+    if rel.is_empty() {
+        return empty_file_error();
+    }
     let path = root.join(rel);
     if !path.is_file() {
         return fail("FileNotFound", format!("file does not exist: {rel}"));
@@ -2260,25 +2353,32 @@ pub fn mark_green(root: &Path, file: &str, reason: &str, force: bool) -> Json {
             "force=True needs a reason explaining why the wiki is still accurate",
         );
     }
+    let prior_rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let symbols = public_symbols(&path);
     let (found_wiki, wiki) = crate::wiki_files::read_wiki(root, rel);
     let wiki_path = found_wiki.unwrap_or_else(|| root.join(format!("{rel}.wiki.md")));
-    let previous = artifacts::read_health(root)
-        .into_iter()
-        .find(|r| r.file == rel);
+    let previous = prior_rows.into_iter().find(|r| r.file == rel);
     let verdict = wiki_verdict(&symbols, &wiki, previous.as_ref(), &wiki_path);
     if wiki.is_empty() {
-        let _ = write_green_row(root, rel, &path, reason, "no_wiki", &symbols.names);
-        return attach_warning(
+        if let Err(e) = write_green_row(root, rel, &path, reason, "no_wiki", &symbols.names) {
+            return crate::fence::defang_json(attach_warning(
+                fail("HealthError", e),
+                symbols.warning,
+            ));
+        }
+        return crate::fence::defang_json(attach_warning(
             ok(vec![
                 ("file", Json::String(rel.into())),
                 ("verification", Json::String("no_wiki".into())),
             ]),
             symbols.warning,
-        );
+        ));
     }
     if !verdict.issues.is_empty() && !force {
-        return attach_warning(
+        return crate::fence::defang_json(attach_warning(
             Json::obj(vec![
                 ("success", Json::Bool(false)),
                 ("error", Json::String("wiki misses public symbols".into())),
@@ -2290,7 +2390,7 @@ pub fn mark_green(root: &Path, file: &str, reason: &str, force: bool) -> Json {
                 ),
             ]),
             symbols.warning.or(verdict.warning),
-        );
+        ));
     }
     let verification = if !symbols.extractor {
         "unchecked"
@@ -2300,15 +2400,15 @@ pub fn mark_green(root: &Path, file: &str, reason: &str, force: bool) -> Json {
         "verified"
     };
     if let Err(e) = write_green_row(root, rel, &path, reason, verification, &symbols.names) {
-        return attach_warning(fail("HealthError", e), symbols.warning);
+        return crate::fence::defang_json(attach_warning(fail("HealthError", e), symbols.warning));
     }
-    attach_warning(
+    crate::fence::defang_json(attach_warning(
         ok(vec![
             ("file", Json::String(rel.into())),
             ("verification", Json::String(verification.into())),
         ]),
         symbols.warning.or(verdict.warning),
-    )
+    ))
 }
 
 struct SymbolScan {
@@ -2515,7 +2615,14 @@ pub fn health_view_with(
     if format == "healing-stats" {
         return healing_stats(root);
     }
-    let mut rows = artifacts::read_health(root);
+    let mut rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut err = fail("CorruptStoreError", e);
+            err.insert("health", Json::String("ERROR".into()));
+            return err;
+        }
+    };
     if let Some(dir) = directory
         .map(|d| d.trim_matches('/'))
         .filter(|d| !d.is_empty())
@@ -2594,6 +2701,12 @@ pub fn cache_status(root: &Path) -> Json {
 }
 
 pub fn validate(root: &Path) -> Json {
+    if let Err(err) = cache::check_store_integrity(root) {
+        let mut value = fail("CorruptStoreError", err);
+        value.insert("health", Json::String("ERROR".into()));
+        value.insert("cache_consistent", Json::Bool(false));
+        return value;
+    }
     let scope = scope::detect(root);
     let files = scope::collect(root, &scope).unwrap_or_default();
     let known: BTreeSet<String> = artifacts::read_health(root)
@@ -3055,6 +3168,11 @@ pub fn record_changes_from(
     dry_run: bool,
     from_commits: bool,
 ) -> Json {
+    if let Some(s) = since {
+        if let Err(msg) = crate::confinement::validate_git_ref_or_range(s, "since") {
+            return fail("InvalidArguments", msg);
+        }
+    }
     let _lock = if dry_run {
         None
     } else {
@@ -3274,13 +3392,7 @@ struct GitChange {
 }
 
 fn git_readonly(root: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
-        .stdin(std::process::Stdio::null());
-    cmd
+    crate::proc::git_command(root)
 }
 
 /// The commit subjects that touched each path in `since` (a range `A..B`, or a single ref
@@ -3289,14 +3401,23 @@ fn commit_subjects(root: &Path, since: Option<&str>) -> Result<BTreeMap<String, 
     let Some(since) = since else {
         return Err("from_commits needs since: a range such as main..HEAD or HEAD~1..HEAD".into());
     };
+    crate::confinement::validate_git_ref_or_range(since, "since")?;
     let range = if since.contains("..") {
         since.to_string()
     } else {
         format!("{since}..HEAD")
     };
     let out = git_readonly(root)
-        .args(["log", "--no-renames"])
-        .args(["--reverse", "--format=%x01%s", "--name-only", &range])
+        .args([
+            "log",
+            "--no-renames",
+            "--reverse",
+            "--format=%x01%s",
+            "--name-only",
+            "--end-of-options",
+            &range,
+            "--",
+        ])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -3331,10 +3452,13 @@ fn commit_subjects(root: &Path, since: Option<&str>) -> Result<BTreeMap<String, 
 }
 
 fn git_changes(root: &Path, since: Option<&str>) -> Result<Vec<GitChange>, String> {
+    if let Some(s) = since {
+        crate::confinement::validate_git_ref_or_range(s, "since")?;
+    }
     if let Some(range) = since.filter(|s| s.contains("..")) {
         // A merge: exactly the files that range changed; the working tree is not consulted.
         let diff = git_readonly(root)
-            .args(["diff", "--name-status", range])
+            .args(["diff", "--name-status", "--end-of-options", range, "--"])
             .output()
             .map_err(|e| e.to_string())?;
         if !diff.status.success() {
@@ -3347,7 +3471,7 @@ fn git_changes(root: &Path, since: Option<&str>) -> Result<Vec<GitChange>, Strin
     }
     if let Some(since) = since {
         let diff = git_readonly(root)
-            .args(["diff", "--name-status", since])
+            .args(["diff", "--name-status", "--end-of-options", since, "--"])
             .output()
             .map_err(|e| e.to_string())?;
         if !diff.status.success() {
@@ -3503,19 +3627,7 @@ fn reason_key_matches(key: &str, path: &str) -> bool {
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
-    fn rec(pattern: &[u8], text: &[u8]) -> bool {
-        if pattern.is_empty() {
-            return text.is_empty();
-        }
-        if pattern[0] == b'*' {
-            return rec(&pattern[1..], text) || (!text.is_empty() && rec(pattern, &text[1..]));
-        }
-        if pattern[0] == b'?' {
-            return !text.is_empty() && rec(&pattern[1..], &text[1..]);
-        }
-        !text.is_empty() && pattern[0] == text[0] && rec(&pattern[1..], &text[1..])
-    }
-    rec(pattern.as_bytes(), text.as_bytes())
+    crate::glob::wildcard_match(pattern, text)
 }
 
 pub fn record_deletion(root: &Path, file: &str, reason: &str) -> Json {
@@ -3523,8 +3635,18 @@ pub fn record_deletion(root: &Path, file: &str, reason: &str) -> Json {
         Ok(lock) => lock,
         Err(err) => return err,
     };
-    let rel = scope::rel_arg(root, file);
+    let rel = match checked_rel_file(root, file) {
+        Ok(r) => r,
+        Err(err) => return err,
+    };
     let rel = rel.as_str();
+    if rel.is_empty() {
+        return empty_file_error();
+    }
+    let prior_rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let written = match artifacts::append_journal(root, "record-deletion", rel, reason) {
         Ok(written) => written,
         Err(e) => return fail("JournalError", e),
@@ -3541,10 +3663,7 @@ pub fn record_deletion(root: &Path, file: &str, reason: &str) -> Json {
         "",
         "deleted",
     );
-    if let Some(old) = artifacts::read_health(root)
-        .into_iter()
-        .find(|r| r.file == rel)
-    {
+    if let Some(old) = prior_rows.into_iter().find(|r| r.file == rel) {
         row.source_hash = old.source_hash.clone();
         row.keep_baseline_from(&old);
     }
@@ -3574,7 +3693,8 @@ fn drop_pending_line(root: &Path, rel: &str) {
     {
         return;
     }
-    let _ = artifacts::write_durable(
+    let _ = crate::confinement::confined_atomic_write(
+        root,
         &path,
         crate::pending_line::remove_item(&text, rel).as_bytes(),
     );
@@ -3585,7 +3705,10 @@ pub fn heal_stubs(root: &Path, min_len: usize, dry_run: bool) -> Json {
         Ok(guard) => guard,
         Err(err) => return err,
     };
-    let mut rows = artifacts::read_health(root);
+    let mut rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let mut healed = 0i64;
     let mut verified_count = 0i64;
     let mut unchecked_count = 0i64;
@@ -3675,7 +3798,10 @@ pub fn prune_health_opts(root: &Path, deleted_missing: bool) -> Json {
     };
     let scope = scope::detect(root);
     let watched = watched_files(root);
-    let rows = artifacts::read_health(root);
+    let rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let before = rows.len();
     let kept: Vec<_> = rows
         .into_iter()
@@ -3690,7 +3816,9 @@ pub fn prune_health_opts(root: &Path, deleted_missing: bool) -> Json {
         })
         .collect();
     let changed = before - kept.len();
-    let _ = artifacts::write_health(root, &kept);
+    if let Err(e) = artifacts::write_health(root, &kept) {
+        return fail("HealthError", e);
+    }
     if deleted_missing {
         let pending = crate::layout::path(root, "pending_updates.md");
         let text = fs::read_to_string(&pending).unwrap_or_default();
@@ -3703,7 +3831,7 @@ pub fn prune_health_opts(root: &Path, deleted_missing: bool) -> Json {
                 out.push('\n');
             }
         }
-        let _ = artifacts::write_durable(&pending, out.as_bytes());
+        let _ = crate::confinement::confined_atomic_write(root, &pending, out.as_bytes());
     }
     ok(vec![
         ("changed", Json::Int(changed as i64)),
@@ -3738,7 +3866,7 @@ pub fn prune_pending(root: &Path) -> Json {
             out.push('\n');
         }
     }
-    let _ = artifacts::write_durable(&path, out.as_bytes());
+    let _ = crate::confinement::confined_atomic_write(root, &path, out.as_bytes());
     ok(vec![("changed", Json::Int(changed))])
 }
 
@@ -3844,7 +3972,10 @@ pub fn metrics_snapshot(root: &Path) -> Json {
         Ok(guard) => guard,
         Err(err) => return err,
     };
-    let rows = artifacts::read_health(root);
+    let rows = match artifacts::read_health_checked(root) {
+        Ok(r) => r,
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     let mut green = 0i64;
     let mut yellow = 0i64;
     let mut red = 0i64;
@@ -3870,12 +4001,12 @@ pub fn metrics_snapshot(root: &Path) -> Json {
         ),
     ]);
     let staging = crate::worktree::staging(root);
-    if fs::create_dir_all(&staging).is_err() {
+    if crate::confinement::confined_create_dir_all(root, &staging).is_err() {
         return fail("MetricsError", "could not create staging dir");
     }
     let latest = staging.join("metrics_latest.json");
     let hist = staging.join("metrics_history.jsonl");
-    if fs::write(&latest, format!("{snap}\n")).is_err() {
+    if crate::confinement::confined_write(root, &latest, format!("{snap}\n").as_bytes()).is_err() {
         return fail("MetricsError", "could not write metrics_latest.json");
     }
     let prev = fs::read_to_string(&hist).unwrap_or_default();
@@ -3885,7 +4016,7 @@ pub fn metrics_snapshot(root: &Path) -> Json {
     }
     body.push_str(&snap.to_string());
     body.push('\n');
-    if fs::write(&hist, &body).is_err() {
+    if crate::confinement::confined_write(root, &hist, body.as_bytes()).is_err() {
         return fail("MetricsError", "could not append metrics_history.jsonl");
     }
     ok(vec![
@@ -3993,7 +4124,11 @@ pub fn barrel_reports(root: &Path) -> Json {
 }
 
 pub fn incremental_status(root: &Path) -> Json {
-    let mut status = crate::maps_out::read_status(root);
+    let mut status = match crate::maps_out::read_status_checked(root) {
+        Ok(Some(s)) => s,
+        Ok(None) => Json::obj(vec![]),
+        Err(e) => return fail("CorruptStoreError", e),
+    };
     if status.get("map_complete").is_none() {
         status = ok(vec![(
             "map_complete",
@@ -4049,20 +4184,26 @@ pub fn serve_once(root: &Path) -> Json {
 }
 
 pub fn serve_loop(root: &Path, port: u16) -> Json {
-    use std::io::Read;
     use std::net::TcpListener;
+    let staging = crate::worktree::staging(root);
+    if let Err(err) = crate::confinement::ensure_confined_path(root, &staging) {
+        return fail("ServeError", err);
+    }
     let addr = format!("127.0.0.1:{port}");
     let listener = match TcpListener::bind(&addr) {
         Ok(listener) => listener,
         Err(err) => return fail("ServeError", err.to_string()),
     };
     let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    let token = crate::serve_http::generate_token();
     eprintln!("wikifier serve http://127.0.0.1:{bound}/index.html");
-    let _ = fs::create_dir_all(crate::worktree::staging(root));
-    let _ = fs::write(
-        crate::worktree::staging(root).join("serve.port"),
-        bound.to_string(),
+    let _ = crate::confinement::confined_write(
+        root,
+        &staging.join("serve.port"),
+        bound.to_string().as_bytes(),
     );
+    let _ =
+        crate::confinement::confined_write(root, &staging.join("serve.token"), token.as_bytes());
     let once = std::env::var("WIKIFIER_SERVE_ONCE").ok().as_deref() == Some("1");
     for conn in listener.incoming() {
         let mut sock = match conn {
@@ -4070,29 +4211,51 @@ pub fn serve_loop(root: &Path, port: u16) -> Json {
             Err(_) => continue,
         };
         let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let mut buf = [0u8; 8192];
-        let n = sock.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let (method, path, _) = request_line(&req);
-        if method == "POST" && path == "/__wikifier/shutdown" {
+        let req = crate::serve_http::read_http_request(&mut sock);
+        if let Err(msg) = crate::serve_http::validate_loopback_host(&req, bound) {
+            let body = fail("ForbiddenHost", msg).to_string();
+            let _ = write_http(&mut sock, "403 Forbidden", "application/json", &body);
+            if once {
+                break;
+            }
+            continue;
+        }
+        if req.method == "POST" && req.path == "/__wikifier/shutdown" {
+            if let Err(msg) = crate::serve_http::validate_mutating_post(&req, &token, bound) {
+                let body = fail("Forbidden", msg).to_string();
+                let _ = write_http(&mut sock, "403 Forbidden", "application/json", &body);
+                if once {
+                    break;
+                }
+                continue;
+            }
             let _ = write_http(&mut sock, "200 OK", "application/json", r#"{"ok":true}"#);
             break;
         }
-        if method == "POST" && path == "/__wikifier/run" {
-            let body = dashboard_run(root, &req);
+        if req.method == "POST" && req.path == "/__wikifier/run" {
+            if let Err(msg) = crate::serve_http::validate_mutating_post(&req, &token, bound) {
+                let body = fail("Forbidden", msg).to_string();
+                let _ = write_http(&mut sock, "403 Forbidden", "application/json", &body);
+                if once {
+                    break;
+                }
+                continue;
+            }
+            let body = dashboard_run(root, &req.body);
             let _ = write_http(&mut sock, "200 OK", "application/json", &body);
             if once {
                 break;
             }
             continue;
         }
-        let (status, content_type, body) = serve_response(root, &req);
+        let (status, content_type, body) = serve_response(root, &req, &token);
         let _ = write_http(&mut sock, status, content_type, &body);
         if once {
             break;
         }
     }
-    let _ = fs::remove_file(crate::worktree::staging(root).join("serve.port"));
+    let _ = fs::remove_file(staging.join("serve.port"));
+    let _ = fs::remove_file(staging.join("serve.token"));
     ok(vec![
         ("bound", Json::Bool(true)),
         ("port", Json::Int(bound as i64)),
@@ -4115,20 +4278,7 @@ fn write_http(
     sock.write_all(body.as_bytes())
 }
 
-fn request_line(req: &str) -> (&str, &str, &str) {
-    let line = req.lines().next().unwrap_or("");
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    (method, path, query)
-}
-
-fn dashboard_run(root: &Path, req: &str) -> String {
-    let body = req
-        .split_once("\r\n\r\n")
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
+fn dashboard_run(root: &Path, body: &str) -> String {
     let cmd = crate::jsonutil::parse(body)
         .ok()
         .and_then(|value| {
@@ -4176,11 +4326,14 @@ fn dashboard_run(root: &Path, req: &str) -> String {
     .to_string()
 }
 
-fn serve_response(root: &Path, req: &str) -> (&'static str, &'static str, String) {
-    let line = req.lines().next().unwrap_or("");
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
+fn serve_response(
+    root: &Path,
+    req: &crate::serve_http::HttpRequest,
+    token: &str,
+) -> (&'static str, &'static str, String) {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+    let query = req.query.as_str();
     if method != "GET" && method != "HEAD" {
         return (
             "405 Method Not Allowed",
@@ -4188,7 +4341,6 @@ fn serve_response(root: &Path, req: &str) -> (&'static str, &'static str, String
             "method not allowed\n".into(),
         );
     }
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path.contains("..") || query.contains("..") {
         return (
             "400 Bad Request",
@@ -4207,7 +4359,11 @@ fn serve_response(root: &Path, req: &str) -> (&'static str, &'static str, String
         );
     }
     match path {
-        "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", dashboard_html(root)),
+        "/" | "/index.html" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            crate::serve_http::inject_token_meta(&dashboard_html(root), token),
+        ),
         "/__wikifier/api/bootstrap" => (
             "200 OK",
             "application/json",
@@ -4268,12 +4424,18 @@ fn serve_response(root: &Path, req: &str) -> (&'static str, &'static str, String
 }
 
 fn serve_project_file(root: &Path, path: &str) -> (&'static str, &'static str, String) {
-    let rel = path.trim_start_matches('/');
-    if rel.is_empty() || rel.contains("..") || rel.split('/').any(|part| part == ".git") {
+    let decoded = crate::serve_http::percent_decode(path);
+    let rel = decoded.trim_start_matches(['/', '\\']);
+    if rel.is_empty()
+        || rel.contains("..")
+        || rel
+            .split(['/', '\\'])
+            .any(crate::root_guard::is_forbidden_repo_segment)
+    {
         return (
-            "404 Not Found",
+            "403 Forbidden",
             "application/json",
-            fail("NotFound", "unknown path").to_string(),
+            fail("ForbiddenPath", "forbidden path").to_string(),
         );
     }
     // The dashboard asks for `library.md`, `file_health.json` and `.wikifier_staging/...`
@@ -4304,43 +4466,7 @@ fn serve_project_file(root: &Path, path: &str) -> (&'static str, &'static str, S
 }
 
 fn serve_file(root: &Path, rel: &str) -> (&'static str, &'static str, String) {
-    if rel.is_empty() {
-        return (
-            "400 Bad Request",
-            "application/json",
-            fail("PathError", "missing path").to_string(),
-        );
-    }
-    let path = root.join(rel);
-    let Ok(canon_root) = root.canonicalize() else {
-        return (
-            "400 Bad Request",
-            "application/json",
-            fail("PathError", "root is not readable").to_string(),
-        );
-    };
-    let Ok(canon) = path.canonicalize() else {
-        return (
-            "404 Not Found",
-            "application/json",
-            fail("FileNotFound", format!("file does not exist: {rel}")).to_string(),
-        );
-    };
-    if !canon.starts_with(&canon_root) {
-        return (
-            "400 Bad Request",
-            "application/json",
-            fail("PathError", "path is outside the project").to_string(),
-        );
-    }
-    match fs::read_to_string(&canon) {
-        Ok(text) => ("200 OK", "text/plain; charset=utf-8", text),
-        Err(err) => (
-            "404 Not Found",
-            "application/json",
-            fail("FileNotFound", err.to_string()).to_string(),
-        ),
-    }
+    crate::serve_http::read_safe_repo_file(root, rel)
 }
 
 fn dashboard_html(root: &Path) -> String {
@@ -4352,35 +4478,13 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         if k == key {
-            return Some(percent_decode(v));
+            return Some(crate::serve_http::percent_decode(v));
         }
     }
     None
 }
 
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-const INDEX_HTML: &str = include_str!("../index.html");
+pub(crate) const INDEX_HTML: &str = include_str!("../index.html");
 
 pub fn monitor_loop(root: &Path, interval_s: u64) -> Json {
     let once = std::env::var("WIKIFIER_MONITOR_ONCE").ok().as_deref() == Some("1");
@@ -4614,6 +4718,12 @@ fn daemon_run(root: &Path, pidfile: &Path) -> Json {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    if !pidfile.is_file() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ =
+                crate::daemon_pid::write_pidfile(root, pidfile, std::process::id() as i32, &exe);
+        }
+    }
     heartbeat_ticks(root, HeartbeatOptions::from_root(root))
 }
 
@@ -4625,6 +4735,9 @@ fn daemon_start(root: &Path, pidfile: &Path, force: bool) -> Json {
             ("action", Json::String("start".into())),
             ("message", Json::String("already running".into())),
         ]);
+    }
+    if let Err(err) = crate::confinement::ensure_confined_path(root, pidfile) {
+        return fail("DaemonError", err);
     }
     let scope = scope::detect(root);
     let ready = readiness_of(
@@ -4639,14 +4752,23 @@ fn daemon_start(root: &Path, pidfile: &Path, force: bool) -> Json {
             format!("readiness is {ready}; pass --force to start the daemon anyway"),
         );
     }
-    let _ = fs::create_dir_all(pidfile.parent().unwrap());
+    if let Some(parent) = pidfile.parent() {
+        if let Err(err) = crate::confinement::confined_create_dir_all(root, parent) {
+            return fail("DaemonError", err);
+        }
+    }
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(err) => return fail("DaemonError", err.to_string()),
     };
     match spawn_daemon(&exe, root) {
         Ok(child) => {
-            let _ = fs::write(pidfile, child.id().to_string());
+            if let Err(err) =
+                crate::daemon_pid::write_pidfile(root, pidfile, child.id() as i32, &exe)
+            {
+                let _ = crate::proc::signal_process(child.id() as i32, 15);
+                return fail("DaemonError", err);
+            }
             ok(vec![
                 ("running", Json::Bool(true)),
                 ("pid", Json::Int(child.id() as i64)),
@@ -4672,16 +4794,34 @@ fn daemon_status(root: &Path, pidfile: &Path) -> Json {
 }
 
 fn daemon_stop(root: &Path, pidfile: &Path) -> Json {
+    let mut mismatch: Option<String> = None;
     for path in [
         pidfile.to_path_buf(),
         crate::daemon_svc::legacy_pid_path(root),
     ] {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(pid) = text.trim().parse::<i32>() {
-                let _ = crate::proc::signal_process(pid, 15);
+        if !path.is_file() {
+            continue;
+        }
+        match crate::daemon_pid::read_pidfile(&path) {
+            Some(rec) => match crate::daemon_pid::verify_record(&rec) {
+                crate::daemon_pid::VerifyOutcome::Verified(pid) => {
+                    let _ = crate::proc::signal_process(pid, 15);
+                    let _ = fs::remove_file(&path);
+                }
+                crate::daemon_pid::VerifyOutcome::NotRunning => {
+                    let _ = fs::remove_file(&path);
+                }
+                crate::daemon_pid::VerifyOutcome::Mismatch(reason) => {
+                    mismatch = Some(reason);
+                }
+            },
+            None => {
+                let _ = fs::remove_file(&path);
             }
         }
-        let _ = fs::remove_file(path);
+    }
+    if let Some(reason) = mismatch {
+        return fail("DaemonError", reason);
     }
     ok(vec![
         ("running", Json::Bool(false)),
@@ -4719,10 +4859,8 @@ fn running_pid(root: &Path) -> Option<i64> {
         crate::daemon_svc::pid_path(root),
         crate::daemon_svc::legacy_pid_path(root),
     ] {
-        if pid_alive(&path) {
-            return fs::read_to_string(path)
-                .ok()
-                .and_then(|text| text.trim().parse().ok());
+        if let Some(pid) = crate::daemon_pid::verified_running_pid(&path) {
+            return Some(pid);
         }
     }
     None
@@ -4739,11 +4877,8 @@ fn spawn_daemon(exe: &Path, root: &Path) -> std::io::Result<std::process::Child>
     // `Command::output()` returns when start exits, not when the daemon does.
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         prevent_stdio_inheritance();
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        crate::proc::configure_no_window(&mut cmd);
     }
     cmd.spawn()
 }
@@ -4769,16 +4904,6 @@ fn prevent_stdio_inheritance() {
     }
 }
 
-fn pid_alive(pidfile: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(pidfile) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<i32>() else {
-        return false;
-    };
-    crate::proc::pid_alive(pid)
-}
-
 /// Run one command. `worktree` / `worktree_root` in `flags` (or a root that is a bare git
 /// worktree of a mapped main checkout) answers for that tree from an overlay; see
 /// `src/worktree.rs`. Without either, this is [`dispatch_main`] unchanged.
@@ -4791,16 +4916,32 @@ pub fn dispatch(
     LOOKUP_ONLY.with(|c| c.set(false));
     REFRESHED.with(|c| *c.borrow_mut() = None);
     STALE_INFO.with(|c| *c.borrow_mut() = None);
+    let allow_home = flag_on(flags, "allow-home-root") || flag_on(flags, "allow_home_root");
     // CLI container & 2-repo parent parity: route `proj_a/src/core.rs` in a container folder
     // or an absolute file path inside a child/other git repo just like MCP.
+    // Never scan `$HOME` or a filesystem root for child projects unless explicitly allowed.
     let routed_root;
     let mut routed_pos;
+    let unsafe_implicit = !allow_home && crate::root_guard::is_unsafe_implicit_root(root);
     let (eff_root, eff_pos): (&Path, &[String]) = if let Some(first) = positional.first() {
-        if let Some((child, rel)) = scope::child_project_for(root, first) {
-            routed_root = child;
-            routed_pos = positional.to_vec();
-            routed_pos[0] = rel;
-            (&routed_root, &routed_pos)
+        if !unsafe_implicit {
+            if let Some((child, rel)) = scope::child_project_for(root, first) {
+                routed_root = child;
+                routed_pos = positional.to_vec();
+                routed_pos[0] = rel;
+                (&routed_root, &routed_pos)
+            } else if name != "init" {
+                if let Some((proj, rel)) = scope::project_for_absolute(root, first) {
+                    routed_root = proj;
+                    routed_pos = positional.to_vec();
+                    routed_pos[0] = rel;
+                    (&routed_root, &routed_pos)
+                } else {
+                    (root, positional)
+                }
+            } else {
+                (root, positional)
+            }
         } else if name != "init" {
             if let Some((proj, rel)) = scope::project_for_absolute(root, first) {
                 routed_root = proj;
@@ -4816,6 +4957,29 @@ pub fn dispatch(
     } else {
         (root, positional)
     };
+    let guarded = match crate::root_guard::resolve_project_root(eff_root, allow_home) {
+        Ok(res) => res,
+        Err(err) => {
+            return if name == "ready" {
+                crate::ready::refused_json(&err)
+            } else {
+                crate::root_guard::root_error_json(&err)
+            };
+        }
+    };
+    let mut rebased_pos;
+    let (eff_root, eff_pos): (&Path, &[String]) =
+        if guarded.ascended_to_git_root && name != "init" && !eff_pos.is_empty() {
+            rebased_pos = eff_pos.to_vec();
+            rebased_pos[0] = crate::root_guard::rebase_file_for_root(
+                &guarded.original,
+                &guarded.root,
+                &rebased_pos[0],
+            );
+            (&guarded.root, &rebased_pos)
+        } else {
+            (&guarded.root, eff_pos)
+        };
     let mut reply = match crate::worktree::target(eff_root, name, flags) {
         crate::worktree::Target::Main => dispatch_main(name, eff_root, eff_pos, flags),
         crate::worktree::Target::Tree { main, tree } => {
@@ -4843,7 +5007,7 @@ pub fn dispatch(
             analysed.map(Json::String).unwrap_or(Json::Null),
         );
     }
-    reply
+    crate::fence::defang_json(reply)
 }
 
 pub(crate) fn dispatch_main(
@@ -4930,6 +5094,9 @@ pub(crate) fn dispatch_main(
             )
         }
         "update-maps" | "update_maps" => {
+            if flag_on(flags, "warm") {
+                return crate::warm::warm(root, flags);
+            }
             let full = flag_on(flags, "full");
             let quiet = flag_on(flags, "quiet");
             let directory = flags.get("directory").cloned().filter(|s| s != "true");
@@ -5020,7 +5187,10 @@ pub(crate) fn dispatch_main(
             let date_text = date
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| crate::timeutil::local_stamp().chars().take(10).collect());
-            let entries = read_journal(root, date);
+            let entries = match artifacts::read_journal_checked(root, date) {
+                Ok(e) => e,
+                Err(msg) => return fail("InvalidArguments", msg),
+            };
             let mut entries: Vec<_> = entries
                 .into_iter()
                 .map(|e| {
@@ -5041,7 +5211,10 @@ pub(crate) fn dispatch_main(
             ])
         }
         "why-file" | "why_file" | "why" => {
-            let journal = artifacts::read_journal(root, None);
+            let journal = match artifacts::read_journal_checked(root, None) {
+                Ok(j) => j,
+                Err(msg) => return fail("PathTraversalError", msg),
+            };
             let journal_total = journal.len();
             let entries = journal
                 .into_iter()
@@ -5091,7 +5264,11 @@ pub(crate) fn dispatch_main(
                 .get("file")
                 .map(|s| s.as_str())
                 .filter(|s| !s.is_empty() && *s != "true");
-            let mut entries = artifacts::read_journal(root, None)
+            let all_journal = match artifacts::read_journal_checked(root, None) {
+                Ok(j) => j,
+                Err(msg) => return fail("PathTraversalError", msg),
+            };
+            let mut entries = all_journal
                 .into_iter()
                 .filter(|e| {
                     let text_ok = q.is_empty() || e.reason.contains(&q) || e.file.contains(&q);
@@ -5187,6 +5364,11 @@ pub(crate) fn dispatch_main(
             ),
         ]),
         "get_file_wiki" => {
+            let clean = match checked_rel_file(root, file) {
+                Ok(c) => c,
+                Err(err) => return err,
+            };
+            let file = clean.as_str();
             if crate::ephemeral::is_unopted_empty(root) {
                 if file.is_empty() {
                     return empty_file_error();
@@ -5341,7 +5523,11 @@ pub(crate) fn dispatch_main(
                 follow,
             )
         }
-        "ready" => crate::ready::ready(root),
+        "ready" => crate::ready::ready_with_options(
+            root,
+            flag_on(flags, "allow-home-root") || flag_on(flags, "allow_home_root"),
+        ),
+        "warm" => crate::warm::warm(root, flags),
         "help" => ok(vec![(
             "commands",
             Json::Array(
@@ -5392,6 +5578,7 @@ pub const CLI_COMMANDS: &[&str] = &[
     "metrics-snapshot",
     "list-core-tools",
     "ready",
+    "warm",
     "init",
     "monitor",
     "serve",
@@ -5452,6 +5639,14 @@ fn path_list_has_entries(root: &Path, name: &str) -> bool {
 
 fn init_project(root: &Path, no_copy: bool, layout: Option<&str>, gitignore: bool) -> Json {
     use crate::layout::Layout;
+    if let Err(err) = crate::confinement::ensure_confined_path(root, &root.join(".wikifier")) {
+        return fail("InitError", err);
+    }
+    if let Err(err) =
+        crate::confinement::ensure_confined_path(root, &root.join(crate::layout::ROOT_STAGING))
+    {
+        return fail("InitError", err);
+    }
     let requested = match layout {
         None => None,
         Some(name) => match Layout::parse(name) {
@@ -5488,15 +5683,13 @@ fn init_project(root: &Path, no_copy: bool, layout: Option<&str>, gitignore: boo
     }
     let write_new = |rel: &str, text: &str, created: &mut Vec<String>| -> bool {
         let path = crate::layout::path(root, rel);
+        if crate::confinement::ensure_confined_path(root, &path).is_err() {
+            return false;
+        }
         if path.exists() {
             return true;
         }
-        if let Some(parent) = path.parent() {
-            if fs::create_dir_all(parent).is_err() {
-                return false;
-            }
-        }
-        if fs::write(&path, text).is_err() {
+        if crate::confinement::confined_write(root, &path, text.as_bytes()).is_err() {
             return false;
         }
         created.push(crate::layout::display(root, rel));
@@ -5578,29 +5771,42 @@ modularity_max_fan_in={}
     }
     for dir in ["journal", "Logged_issues"] {
         let path = crate::layout::path(root, dir);
+        if crate::confinement::ensure_confined_path(root, &path).is_err() {
+            return fail("InitError", format!("could not create {dir}"));
+        }
         if !path.is_dir() {
-            if fs::create_dir_all(&path).is_err() {
+            if crate::confinement::confined_create_dir_all(root, &path).is_err() {
                 return fail("InitError", format!("could not create {dir}"));
             }
             created.push(crate::layout::display(root, dir));
         }
     }
     let staging = crate::layout::staging(root);
-    if !staging.is_dir() && fs::create_dir_all(&staging).is_err() {
+    if crate::confinement::confined_create_dir_all(root, &staging).is_err() {
         return fail("InitError", "could not create the staging directory");
     }
     let index = crate::layout::path(root, "index.html");
+    if crate::confinement::ensure_confined_path(root, &index).is_err() {
+        return fail("InitError", "index.html path escapes project root");
+    }
     let mut copied = false;
     if !no_copy && !index.is_file() {
-        if fs::write(&index, INDEX_HTML).is_err() {
+        if crate::confinement::confined_write(root, &index, INDEX_HTML.as_bytes()).is_err() {
             return fail("InitError", "could not write index.html");
         }
         copied = true;
         created.push(crate::layout::display(root, "index.html"));
     }
     let marker = root.join(".wikifier");
-    let _ = fs::create_dir_all(&marker);
-    let _ = fs::write(marker.join("marker"), format!("wikifier {VERSION}\n"));
+    if crate::confinement::confined_write(
+        root,
+        &marker.join("marker"),
+        format!("wikifier {VERSION}\n").as_bytes(),
+    )
+    .is_err()
+    {
+        return fail("InitError", "could not write .wikifier/marker");
+    }
     let gitignore_note = if gitignore {
         crate::layout::ensure_gitignore(root, INDEX_HTML)
     } else {

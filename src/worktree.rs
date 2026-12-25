@@ -53,6 +53,33 @@ pub(crate) fn is_overlay(root: &Path) -> bool {
     find(root).is_some()
 }
 
+/// Returns `(main_root, overlay_dir)` while `root` is registered as an active worktree overlay.
+pub(crate) fn active_overlay_roots(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let o = find(root)?;
+    Some((o.main, o.dir))
+}
+
+/// Returns `true` if `candidate` resolves strictly inside `root` (or, for an active
+/// worktree overlay, inside the worktree, main checkout, or overlay state directory).
+pub(crate) fn path_allowed(root: &Path, candidate: &Path) -> bool {
+    if crate::root_guard::is_symlink_or_junction(candidate, None) {
+        return false;
+    }
+    let canon_root = crate::root_guard::canonical_clean(root);
+    if crate::root_guard::canonical_within_root(&canon_root, candidate).is_some() {
+        return true;
+    }
+    if let Some(o) = find(root) {
+        for base in [&o.tree, &o.main, &o.dir] {
+            let canon_base = crate::root_guard::canonical_clean(base);
+            if crate::root_guard::canonical_within_root(&canon_base, candidate).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The staging directory for `root`: the overlay directory for a registered worktree, else
 /// the layout's own (`root/.wikifier_staging`, or `root/.wikifier/staging` when contained).
 pub(crate) fn staging(root: &Path) -> PathBuf {
@@ -90,7 +117,7 @@ pub(crate) fn state_write(root: &Path, rel: &str) -> PathBuf {
     };
     let path = o.dir.join("state").join(rel);
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        let _ = crate::confinement::confined_create_dir_all(&o.main, parent);
     }
     path
 }
@@ -194,6 +221,10 @@ fn fail(error_type: &str, error: String) -> Json {
 /// started inside a worktree (or a `project_root` pointing at one) gets the tree's answer
 /// instead of an empty map. Every other root runs as it always did.
 pub(crate) fn target(root: &Path, name: &str, flags: &BTreeMap<String, String>) -> Target {
+    let allow_home = flags
+        .get("allow-home-root")
+        .or_else(|| flags.get("allow_home_root"))
+        .is_some_and(|v| v == "true" || v == "1");
     let raw = ["worktree", "worktree_root", "worktree-root"]
         .iter()
         .find_map(|key| flags.get(*key))
@@ -204,59 +235,88 @@ pub(crate) fn target(root: &Path, name: &str, flags: &BTreeMap<String, String>) 
             "WorktreeError",
             "--worktree needs a path: pass the absolute path of your git worktree.".into(),
         )),
-        Some(raw) => match validate(root, &raw) {
+        Some(raw) => match validate(root, &raw, allow_home) {
             Ok(Some(tree)) => Target::Tree {
                 main: clean(root.canonicalize().unwrap_or_else(|_| root.to_path_buf())),
                 tree,
             },
             Ok(None) => Target::Main,
-            Err(err) => Target::Fail(fail("WorktreeError", err)),
+            Err(err_json) => Target::Fail(err_json),
         },
-        None => match auto(root, name) {
+        None => match auto(root, name, allow_home) {
             Some((main, tree)) => Target::Tree { main, tree },
             None => Target::Main,
         },
     }
 }
 
-/// `Ok(None)` when the tree is main itself.
-fn validate(main: &Path, raw: &str) -> Result<Option<PathBuf>, String> {
+/// `Ok(None)` when the tree is main itself. Enforces `velum::root::validate_root_path`
+/// before and after canonicalization and requires a matching git common dir (`WK-P2-6`).
+fn validate(main: &Path, raw: &str, allow_home: bool) -> Result<Option<PathBuf>, Json> {
     let given = PathBuf::from(raw);
+    if let Err(err) = crate::velum::root::validate_root_path(&given, allow_home) {
+        return Err(crate::root_guard::root_error_json(&err));
+    }
     if !given.is_absolute() {
-        return Err(format!(
-            "worktree_root must be an absolute path, got {raw}. Pass the full path of your git worktree."
+        return Err(fail(
+            "WorktreeError",
+            format!(
+                "worktree_root must be an absolute path, got {raw}. Pass the full path of your git worktree."
+            ),
         ));
     }
     if !given.is_dir() {
-        return Err(format!(
-            "worktree_root does not exist: {raw}. Pass the absolute path of your git worktree (git worktree list shows them), or omit it to query main."
+        return Err(fail(
+            "WorktreeError",
+            format!(
+                "worktree_root does not exist: {raw}. Pass the absolute path of your git worktree (git worktree list shows them), or omit it to query main."
+            ),
         ));
     }
-    let tree = clean(given.canonicalize().map_err(|e| format!("{raw}: {e}"))?);
+    let tree = clean(
+        given
+            .canonicalize()
+            .map_err(|e| fail("WorktreeError", format!("{raw}: {e}")))?,
+    );
+    if let Err(err) = crate::velum::root::validate_root_path(&tree, allow_home) {
+        return Err(crate::root_guard::root_error_json(&err));
+    }
     let main_real = clean(main.canonicalize().unwrap_or_else(|_| main.to_path_buf()));
     if tree == main_real {
         return Ok(None);
     }
     match (git_common_dir(&main_real), git_common_dir(&tree)) {
         (Some(base), Some(other)) if base == other => Ok(Some(tree)),
-        (Some(base), Some(other)) => Err(format!(
-            "worktree_root {} is not a checkout of {}: its git common dir is {}, main's is {}. Pass a worktree made with git -C <main> worktree add, or omit worktree_root.",
-            tree.display(),
-            main_real.display(),
-            other.display(),
-            base.display()
+        (Some(base), Some(other)) => Err(fail(
+            "WorktreeError",
+            format!(
+                "worktree_root {} is not a checkout of {}: its git common dir is {}, main's is {}. Pass a worktree made with git -C <main> worktree add, or omit worktree_root.",
+                tree.display(),
+                main_real.display(),
+                other.display(),
+                base.display()
+            ),
         )),
-        (Some(_), None) => Err(format!(
-            "worktree_root {} has no .git, so it is not a worktree of {}. Pass the worktree's top-level directory (git rev-parse --show-toplevel).",
-            tree.display(),
-            main_real.display()
+        (Some(_), None) => Err(fail(
+            "WorktreeError",
+            format!(
+                "worktree_root {} has no .git, so it is not a worktree of {}. Pass the worktree's top-level directory (git rev-parse --show-toplevel).",
+                tree.display(),
+                main_real.display()
+            ),
         )),
-        // Main is not a git checkout: any other directory is a copy of the project.
-        (None, _) => Ok(Some(tree)),
+        (None, _) => Err(fail(
+            "WorktreeError",
+            format!(
+                "worktree_root {} is refused because {} is not a git repository. Pass a linked git worktree of a git project, or omit worktree_root.",
+                tree.display(),
+                main_real.display()
+            ),
+        )),
     }
 }
 
-fn auto(root: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
+fn auto(root: &Path, name: &str, allow_home: bool) -> Option<(PathBuf, PathBuf)> {
     if name == "init" || !root.join(".git").is_file() || has_state(root) {
         return None;
     }
@@ -266,6 +326,7 @@ fn auto(root: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let main = common.parent()?.to_path_buf();
+    crate::velum::root::validate_root_path(&main, allow_home).ok()?;
     if main == tree || !has_state(&main) {
         return None;
     }
@@ -454,7 +515,7 @@ fn needs_health(name: &str) -> bool {
 
 fn prepare(main: &Path, tree: &Path, health: bool) -> Result<Active, String> {
     let dir = overlay_dir(main, tree);
-    prune(&overlays_dir(main), &dir);
+    prune(main, &overlays_dir(main), &dir);
     if !dir.join("worktree.txt").is_file() {
         seed(main, tree, &dir)?;
     }
@@ -502,34 +563,39 @@ fn prepare(main: &Path, tree: &Path, health: bool) -> Result<Active, String> {
 /// marks a finished seed and names the tree for pruning.
 fn seed(main: &Path, tree: &Path, dir: &Path) -> Result<(), String> {
     let _main_lock = crate::project_lock::ProjectLock::acquire(main)?;
+    crate::confinement::ensure_confined_path(main, dir)?;
     if dir.join("worktree.txt").is_file() {
         return Ok(());
     }
     if dir.exists() {
-        fs::remove_dir_all(dir).map_err(|e| format!("reset overlay {}: {e}", dir.display()))?;
+        crate::confinement::confined_remove_dir_all(main, dir)
+            .map_err(|e| format!("reset overlay {}: {e}", dir.display()))?;
     }
-    fs::create_dir_all(dir).map_err(|e| format!("create overlay {}: {e}", dir.display()))?;
+    crate::confinement::confined_create_dir_all(main, dir)
+        .map_err(|e| format!("create overlay {}: {e}", dir.display()))?;
     let staging = crate::layout::staging(main);
     let cache = staging.join("wk_cache");
     if cache.is_dir() {
-        copy_tree(&cache, &dir.join("wk_cache"))?;
+        copy_tree(main, &cache, &dir.join("wk_cache"))?;
     }
     let low_conf = staging.join("low_conf.tsv");
     if low_conf.is_file() {
-        fs::copy(&low_conf, dir.join("low_conf.tsv")).map_err(|e| e.to_string())?;
+        let dst = dir.join("low_conf.tsv");
+        crate::confinement::ensure_confined_path(main, &dst)?;
+        fs::copy(&low_conf, &dst).map_err(|e| e.to_string())?;
     }
-    fs::write(
-        dir.join("worktree.txt"),
-        format!("{}\n{}\n", tree.display(), main.display()),
+    crate::confinement::confined_write(
+        main,
+        &dir.join("worktree.txt"),
+        format!("{}\n{}\n", tree.display(), main.display()).as_bytes(),
     )
-    .map_err(|e| e.to_string())
 }
 
 /// Copy a cache directory: hard links where the file system allows, else copies. Its
 /// files are small and many (about 2,200 on a large Rust workspace), so the work runs on several threads.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+fn copy_tree(main: &Path, from: &Path, to: &Path) -> Result<(), String> {
     let mut pairs = Vec::new();
-    list_tree(from, to, &mut pairs)?;
+    list_tree(main, from, to, &mut pairs)?;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -561,8 +627,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Create the directories under `to` and list the files to copy, skipping locks and
 /// half-written temp files.
-fn list_tree(from: &Path, to: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
-    fs::create_dir_all(to).map_err(|e| e.to_string())?;
+fn list_tree(
+    main: &Path,
+    from: &Path,
+    to: &Path,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    crate::confinement::confined_create_dir_all(main, to)?;
     for entry in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
         let name = entry.file_name();
         let text = name.to_string_lossy();
@@ -570,9 +641,12 @@ fn list_tree(from: &Path, to: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Resul
             continue;
         }
         let path = entry.path();
+        if crate::root_guard::is_symlink_or_junction(&path, entry.file_type().ok().as_ref()) {
+            continue;
+        }
         let dest = to.join(&name);
         if path.is_dir() {
-            list_tree(&path, &dest, out)?;
+            list_tree(main, &path, &dest, out)?;
         } else {
             out.push((path, dest));
         }
@@ -645,13 +719,19 @@ fn adopt_unchanged(main: &Path, tree: &Path) -> usize {
 }
 
 /// Drop overlays whose worktree is gone, and seeds that never finished.
-fn prune(overlays: &Path, keep: &Path) {
+fn prune(main: &Path, overlays: &Path, keep: &Path) {
+    if crate::confinement::ensure_confined_path(main, overlays).is_err() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(overlays) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path == keep || !path.is_dir() {
+        if path == keep
+            || !path.is_dir()
+            || crate::root_guard::is_symlink_or_junction(&path, entry.file_type().ok().as_ref())
+        {
             continue;
         }
         let stale = match fs::read_to_string(path.join("worktree.txt")) {
@@ -668,7 +748,7 @@ fn prune(overlays: &Path, keep: &Path) {
                 .is_some_and(|age| age >= PARTIAL_SEED_AGE),
         };
         if stale {
-            let _ = fs::remove_dir_all(&path);
+            let _ = crate::confinement::confined_remove_dir_all(main, &path);
         }
     }
 }

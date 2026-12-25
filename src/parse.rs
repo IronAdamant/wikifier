@@ -939,12 +939,12 @@ fn mask_python(src: &str) -> (String, Vec<String>) {
             let mut j = body_start;
             while j + q.len() <= b.len() && &b[j..j + q.len()] != q.as_slice() {
                 if b[j] == b'\\' && q.len() == 1 {
-                    j += 2;
+                    j = (j + 2).min(b.len());
                     continue;
                 }
                 j += 1;
             }
-            let body = String::from_utf8_lossy(&b[body_start..j]).into_owned();
+            let body = String::from_utf8_lossy(&b[body_start..j.min(b.len())]).into_owned();
             let recent = recent_call(&code_tail);
             if recent == "import_module" || recent == "__import__" {
                 let lit = body.trim();
@@ -1151,168 +1151,190 @@ fn parse_py_stmt(stmt: &str) -> Option<RawImport> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum JsScanFrame {
+    Code {
+        brace: usize,
+        in_template_expr: bool,
+    },
+    Template,
+}
+
 fn scan_js(src: &str) -> Scan {
     let b = src.as_bytes();
     let mut i = 0;
     let mut imports = Vec::new();
     let mut local_exports = Vec::new();
     let mut tail = String::new();
+    let mut stack = vec![JsScanFrame::Code {
+        brace: 0,
+        in_template_expr: false,
+    }];
     while i < b.len() {
-        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        if b[i] == b'\'' || b[i] == b'"' {
-            i = skip_js_string(b, i);
-            tail.push(' ');
-            continue;
-        }
-        if b[i] == b'`' {
-            i = scan_template(b, i, &mut imports, &mut local_exports);
-            continue;
-        }
-        if b[i] == b'/' && js_regex_start(&tail) {
-            i += 1;
-            while i < b.len() && b[i] != b'/' && b[i] != b'\n' {
-                if b[i] == b'\\' {
+        match *stack.last().unwrap_or(&JsScanFrame::Code {
+            brace: 0,
+            in_template_expr: false,
+        }) {
+            JsScanFrame::Template => {
+                if b[i] == b'`' {
+                    stack.pop();
+                    i += 1;
+                    tail.push(' ');
+                } else if b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
+                    stack.push(JsScanFrame::Code {
+                        brace: 0,
+                        in_template_expr: true,
+                    });
                     i += 2;
-                    continue;
-                }
-                i += 1;
-            }
-            if i < b.len() && b[i] == b'/' {
-                i += 1;
-            }
-            tail.push(' ');
-            continue;
-        }
-        if starts_word(b, i, "import") {
-            let after = i + "import".len();
-            if after < b.len() && b[after] == b'(' {
-                if let Some((spec, next)) = read_call_spec(src, after) {
-                    imports.push(RawImport {
-                        spec,
-                        names: Vec::new(),
-                        kind: Kind::Dynamic,
-                        conditional: false,
-                        inline_depth: 0,
-                    });
-                    i = next;
                     tail.clear();
-                    continue;
+                } else if b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                } else {
+                    i += 1;
                 }
-            }
-            if let Some((imp, n)) = read_import_statement(&src[after..]) {
-                imports.push(imp);
-                i = after + n;
-                tail.clear();
                 continue;
             }
-        }
-        if starts_word(b, i, "export") {
-            let rest = &src[i + "export".len()..];
-            let trimmed = rest.trim_start();
-            let lead = rest.len() - trimmed.len();
-            if trimmed.starts_with('*') || (trimmed.starts_with('{') && trimmed.contains(" from "))
-            {
-                if let Some((imp, n)) = read_export_from(trimmed) {
-                    imports.push(imp);
-                    i = i + "export".len() + lead + n;
-                    tail.clear();
+            JsScanFrame::Code {
+                brace,
+                in_template_expr,
+            } => {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
                     continue;
                 }
-            } else if let Some(name) = export_local_name(trimmed) {
-                local_exports.push(name);
-                i += "export".len();
-                continue;
-            }
-        }
-        if starts_word(b, i, "require") {
-            let after = i + "require".len();
-            if after < b.len() && b[after] == b'(' {
-                if let Some((spec, next)) = read_call_spec(src, after) {
-                    imports.push(RawImport {
-                        spec,
-                        names: Vec::new(),
-                        kind: Kind::Dynamic,
-                        conditional: false,
-                        inline_depth: 0,
-                    });
-                    i = next;
-                    tail.clear();
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(b.len());
                     continue;
                 }
+                if b[i] == b'\'' || b[i] == b'"' {
+                    i = skip_js_string(b, i);
+                    tail.push(' ');
+                    continue;
+                }
+                if b[i] == b'`' {
+                    stack.push(JsScanFrame::Template);
+                    i += 1;
+                    continue;
+                }
+                if in_template_expr && b[i] == b'{' {
+                    if let Some(JsScanFrame::Code { brace: br, .. }) = stack.last_mut() {
+                        *br += 1;
+                    }
+                    tail.push('{');
+                    i += 1;
+                    continue;
+                }
+                if in_template_expr && b[i] == b'}' {
+                    if brace == 0 {
+                        stack.pop();
+                        tail.clear();
+                    } else {
+                        if let Some(JsScanFrame::Code { brace: br, .. }) = stack.last_mut() {
+                            *br -= 1;
+                        }
+                        tail.push('}');
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b[i] == b'/' && js_regex_start(&tail) {
+                    i += 1;
+                    while i < b.len() && b[i] != b'/' && b[i] != b'\n' {
+                        if b[i] == b'\\' {
+                            i = (i + 2).min(b.len());
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    if i < b.len() && b[i] == b'/' {
+                        i += 1;
+                    }
+                    tail.push(' ');
+                    continue;
+                }
+                if starts_word(b, i, "import") {
+                    let after = i + "import".len();
+                    if after < b.len() && b[after] == b'(' {
+                        if let Some((spec, next)) = read_call_spec(src, after) {
+                            imports.push(RawImport {
+                                spec,
+                                names: Vec::new(),
+                                kind: Kind::Dynamic,
+                                conditional: false,
+                                inline_depth: 0,
+                            });
+                            i = next;
+                            tail.clear();
+                            continue;
+                        }
+                    }
+                    if let Some((imp, n)) = read_import_statement(&src[after..]) {
+                        imports.push(imp);
+                        i = after + n;
+                        tail.clear();
+                        continue;
+                    }
+                }
+                if starts_word(b, i, "export") {
+                    let rest = &src[i + "export".len()..];
+                    let trimmed = rest.trim_start();
+                    let lead = rest.len() - trimmed.len();
+                    if trimmed.starts_with('*')
+                        || (trimmed.starts_with('{') && trimmed.contains(" from "))
+                    {
+                        if let Some((imp, n)) = read_export_from(trimmed) {
+                            imports.push(imp);
+                            i = i + "export".len() + lead + n;
+                            tail.clear();
+                            continue;
+                        }
+                    } else if let Some(name) = export_local_name(trimmed) {
+                        local_exports.push(name);
+                        i += "export".len();
+                        continue;
+                    }
+                }
+                if starts_word(b, i, "require") {
+                    let after = i + "require".len();
+                    if after < b.len() && b[after] == b'(' {
+                        if let Some((spec, next)) = read_call_spec(src, after) {
+                            imports.push(RawImport {
+                                spec,
+                                names: Vec::new(),
+                                kind: Kind::Dynamic,
+                                conditional: false,
+                                inline_depth: 0,
+                            });
+                            i = next;
+                            tail.clear();
+                            continue;
+                        }
+                    }
+                }
+                if !src.is_char_boundary(i) {
+                    i += 1;
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                tail.push(ch);
+                while tail.chars().count() > 12 {
+                    tail.remove(0);
+                }
+                i += ch.len_utf8();
             }
         }
-        if !src.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        let ch = src[i..].chars().next().unwrap();
-        tail.push(ch);
-        while tail.chars().count() > 12 {
-            tail.remove(0);
-        }
-        i += ch.len_utf8();
     }
     Scan {
         imports,
         local_exports,
         ..Scan::default()
     }
-}
-
-fn scan_template(
-    b: &[u8],
-    mut i: usize,
-    imports: &mut Vec<RawImport>,
-    local_exports: &mut Vec<String>,
-) -> usize {
-    i += 1;
-    while i < b.len() && b[i] != b'`' {
-        if b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
-            i += 2;
-            let start = i;
-            let mut depth = 1;
-            while i < b.len() && depth > 0 {
-                if b[i] == b'{' {
-                    depth += 1;
-                } else if b[i] == b'}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                } else if b[i] == b'\'' || b[i] == b'"' || b[i] == b'`' {
-                    i = skip_js_string(b, i);
-                    continue;
-                }
-                i += 1;
-            }
-            let expr = String::from_utf8_lossy(&b[start..i]).to_string();
-            let inner = scan_js(&expr);
-            imports.extend(inner.imports);
-            local_exports.extend(inner.local_exports);
-            if i < b.len() && b[i] == b'}' {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    if i < b.len() && b[i] == b'`' {
-        i += 1;
-    }
-    i
 }
 
 fn export_local_name(trimmed: &str) -> Option<String> {
@@ -1357,7 +1379,7 @@ fn skip_js_string(b: &[u8], i: usize) -> usize {
     let mut j = i + 1;
     while j < b.len() {
         if b[j] == b'\\' {
-            j += 2;
+            j = (j + 2).min(b.len());
             continue;
         }
         if b[j] == q {
@@ -1406,13 +1428,27 @@ fn read_call_spec(code: &str, paren: usize) -> Option<(String, usize)> {
     let start = i;
     while i < bytes.len() && bytes[i] != q {
         if bytes[i] == b'\\' {
-            i += 2;
+            i += 1;
+            if i < bytes.len() {
+                if let Some(ch) = code.get(i..).and_then(|s| s.chars().next()) {
+                    i += ch.len_utf8();
+                } else {
+                    i = bytes.len();
+                }
+            }
             continue;
         }
         i += 1;
     }
+    if i >= bytes.len()
+        || bytes[i] != q
+        || !code.is_char_boundary(start)
+        || !code.is_char_boundary(i)
+    {
+        return None;
+    }
     let spec = code[start..i].to_string();
-    Some((spec, i + 1))
+    Some((spec, (i + 1).min(bytes.len())))
 }
 
 fn read_import_statement(rest: &str) -> Option<(RawImport, usize)> {
@@ -1492,10 +1528,11 @@ fn brace_names(head: &str) -> Vec<String> {
     let Some(a) = head.find('{') else {
         return Vec::new();
     };
-    let Some(b) = head.find('}') else {
+    let rest = &head[a + 1..];
+    let Some(b) = rest.find('}') else {
         return Vec::new();
     };
-    head[a + 1..b]
+    rest[..b]
         .split(',')
         .filter_map(|part| {
             let part = part.trim();
@@ -1911,7 +1948,7 @@ fn skip_rust_string(b: &[u8], i: usize) -> Option<usize> {
         i += 1;
         while i < b.len() {
             if b[i] == b'\\' {
-                i += 2;
+                i = (i + 2).min(b.len());
                 continue;
             }
             if b[i] == b'"' {
@@ -2623,37 +2660,7 @@ fn cargo_package_dirs(root: &Path) -> Vec<String> {
 }
 
 fn cargo_glob_match(pattern: &str, path: &str) -> bool {
-    let pat: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
-    let segs: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    fn rec(pat: &[&str], segs: &[&str]) -> bool {
-        if pat.is_empty() {
-            return segs.is_empty();
-        }
-        if pat[0] == "**" {
-            return rec(&pat[1..], segs) || (!segs.is_empty() && rec(pat, &segs[1..]));
-        }
-        if segs.is_empty() {
-            return false;
-        }
-        segment_glob(pat[0], segs[0]) && rec(&pat[1..], &segs[1..])
-    }
-    rec(&pat, &segs)
-}
-
-fn segment_glob(pattern: &str, segment: &str) -> bool {
-    fn rec(pat: &[u8], seg: &[u8]) -> bool {
-        if pat.is_empty() {
-            return seg.is_empty();
-        }
-        if pat[0] == b'*' {
-            return rec(&pat[1..], seg) || (!seg.is_empty() && rec(pat, &seg[1..]));
-        }
-        if pat[0] == b'?' {
-            return !seg.is_empty() && rec(&pat[1..], &seg[1..]);
-        }
-        !seg.is_empty() && pat[0] == seg[0] && rec(&pat[1..], &seg[1..])
-    }
-    rec(pattern.as_bytes(), segment.as_bytes())
+    crate::glob::path_glob_match(pattern, path)
 }
 
 fn scan_go(src: &str) -> Scan {

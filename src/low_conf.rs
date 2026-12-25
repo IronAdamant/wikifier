@@ -43,7 +43,6 @@ pub fn store_updates(root: &Path, updates: &[(String, i64)], removed: &[String])
             map.insert(rel.clone(), *count);
         }
     }
-    let _ = fs::create_dir_all(crate::worktree::staging(root));
     let mut body = String::new();
     for (rel, count) in &map {
         body.push_str(rel);
@@ -51,7 +50,7 @@ pub fn store_updates(root: &Path, updates: &[(String, i64)], removed: &[String])
         body.push_str(&count.to_string());
         body.push('\n');
     }
-    let _ = fs::write(path(root), body);
+    let _ = crate::confinement::confined_write(root, &path(root), body.as_bytes());
 }
 
 pub fn actionable_total(root: &Path, directory: Option<&str>) -> i64 {

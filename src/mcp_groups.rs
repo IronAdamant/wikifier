@@ -331,8 +331,9 @@ impl AgentTools {
             "tools" => &mut self.tools,
             "disable" => &mut self.disable,
             _ => {
+                let safe_key = sanitize_warn_token(key);
                 self.warnings.push(format!(
-                    "AGENTS.md agent-tools: unknown key \"{key}\" for wikifier; write \"wikifier: tools <groups>\" or \"wikifier: disable <groups>\""
+                    "AGENTS.md agent-tools: unknown key \"{safe_key}\" for wikifier; write \"wikifier: tools <groups>\" or \"wikifier: disable <groups>\""
                 ));
                 return;
             }
@@ -379,9 +380,15 @@ fn env_unknown(var: &str, name: &str) -> String {
     )
 }
 
+fn sanitize_warn_token(raw: &str) -> String {
+    let defanged = crate::fence::defang_untrusted(raw);
+    defanged.chars().take(64).collect()
+}
+
 fn block_unknown(name: &str) -> String {
+    let safe = sanitize_warn_token(name);
     format!(
-        "AGENTS.md agent-tools: unknown group \"{name}\" for wikifier; groups: {}",
+        "AGENTS.md agent-tools: unknown group \"{safe}\" for wikifier; groups: {}",
         group_names().join(", ")
     )
 }

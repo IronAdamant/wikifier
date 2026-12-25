@@ -436,7 +436,11 @@ async function stopServer() {
         'The <code>wikifier serve</code> process has shut down and this page is now frozen. ' +
         'To come back, run <code>wikifier serve</code> in the project folder again and reload.');
     try {
-        const res = await fetch('/__wikifier/shutdown', { method: 'POST' });
+        const tok = document.querySelector('meta[name="wikifier-token"]')?.content || '';
+        const res = await fetch('/__wikifier/shutdown', {
+            method: 'POST',
+            headers: tok ? { 'X-Wikifier-Token': tok } : {},
+        });
         if (res.ok) { done(); return; }
     } catch (e) { done(); return; }  // connection drop while stopping = success
     toast('Could not stop the server');
@@ -457,9 +461,12 @@ async function runCommand(cmdKey, btn) {
     con.classList.add('show');
     con.textContent = '$ wikifier ' + cmdKey + '\nrunning…';
     try {
+        const tok = document.querySelector('meta[name="wikifier-token"]')?.content || '';
+        const headers = { 'Content-Type': 'application/json' };
+        if (tok) headers['X-Wikifier-Token'] = tok;
         const res = await fetch('/__wikifier/run', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({ cmd: cmdKey }),
         });
         const out = await res.json();

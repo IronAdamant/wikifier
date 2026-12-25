@@ -17,7 +17,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::SystemTime;
 
 use crate::scope::{self, Scope};
@@ -71,18 +71,15 @@ pub fn behind_commits(root: &Path) -> Option<i64> {
     if then == now {
         return Some(0);
     }
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
+    let out = crate::proc::git_command(root)
         .args([
             "rev-list",
             "--left-right",
             "--count",
+            "--end-of-options",
             &format!("{then}...{now}"),
+            "--",
         ])
-        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -135,13 +132,17 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 /// Files that differ between two commits, `/`-separated, deletions and both sides of a
 /// rename included. `None` when git cannot answer (not installed, commit gone).
 fn changed_paths(root: &Path, then: &str, now: &str) -> Option<Vec<String>> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
-        .args(["diff", "--name-only", "--no-renames", "-z", then, now, "--"])
-        .stdin(Stdio::null())
+    let out = crate::proc::git_command(root)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            then,
+            now,
+            "--",
+        ])
         .stderr(Stdio::null())
         .output()
         .ok()?;

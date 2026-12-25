@@ -523,7 +523,7 @@ fn a_root_that_is_a_bare_worktree_is_answered_as_one() {
 }
 
 #[test]
-fn a_main_without_git_accepts_a_copy_of_the_tree() {
+fn a_main_without_git_refuses_unrelated_outside_worktree() {
     let base = scratch("copy");
     let main = base.join("main");
     write(&main, "map_paths.txt", "src\n");
@@ -541,11 +541,15 @@ fn a_main_without_git_accepts_a_copy_of_the_tree() {
         &flags(&[("worktree_root", &copy.display().to_string())]),
     );
     assert_eq!(
-        strings(&value, "dependents"),
-        ["src/e.rs", "src/lib.rs"],
+        value.get("success").and_then(|v| v.as_bool()),
+        Some(false),
+        "non-git project must refuse arbitrary outside worktree_root (WK-P2-6): {value}"
+    );
+    assert_eq!(
+        value.get("error_type").and_then(|v| v.as_str()),
+        Some("WorktreeError"),
         "{value}"
     );
-    assert_eq!(value.get("overlay_files"), Some(&Json::Int(2)), "{value}");
 }
 
 #[test]
