@@ -314,18 +314,19 @@ fn wk_p2_5_serve_blocks_git_sigillum_and_enforces_csrf_token() {
 
     let port_file = fx.repo().join(".wikifier_staging/serve.port");
     let token_file = fx.repo().join(".wikifier_staging/serve.token");
-    let port = (0..100)
+    let (port, token) = (0..250)
         .find_map(|_| {
-            thread::sleep(Duration::from_millis(30));
-            fs::read_to_string(&port_file)
+            thread::sleep(Duration::from_millis(40));
+            let port = fs::read_to_string(&port_file)
                 .ok()
-                .and_then(|s| s.trim().parse::<u16>().ok())
+                .and_then(|s| s.trim().parse::<u16>().ok())?;
+            let tok = fs::read_to_string(&token_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())?;
+            Some((port, tok))
         })
-        .expect("serve.port");
-    let token = fs::read_to_string(&token_file)
-        .expect("serve.token")
-        .trim()
-        .to_string();
+        .expect("serve.port and serve.token");
 
     for req_path in [
         "/__wikifier/api/file?path=.git/config",
