@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [Unreleased] - 2026-12-26
+
+### Added
+- **Warm Pre-Warmer, Compact MCP & 5-State Readiness (`src/warm.rs`, `src/mcp_compact.rs`, `src/root_guard.rs`):** Added fast incremental `--warm` / `warm`, unambiguous 5-state `health` (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`), compact-by-default MCP shaping (`verbose: true` opt-in), and strict per-call `project_root` validation (`$HOME`, system roots, drive-relative paths refused).
+- **Embedded `Velum v0.3.6` subset (`src/velum/`, 7 files, `stamp=bad68d5a...`):** Verified verbatim via `velum embed-check src/velum`.
+
+### Security & Hardening (QA Passes #1/#2, Combined Suites #1/#2, Meta-Reviews #1/#2)
+- **Standalone MCP & Resource Secret Redaction (`src/redact.rs`, `src/redact_pem.rs`, `src/redact_url.rs`, `src/fence.rs`):** Added pure-`std` `CleanView` invisible-char secret redaction (PEM incl. JSON-escaped truncated PEM, AWS, GitHub, OpenAI, Anthropic, Bearer, `<10`-byte & `\\u0040`/`\\u003a` URL credentials) across all MCP tool responses (`search_journal`, etc.) and `resources/read` (`wikifier://journal`, `wikifier://library`) alongside `<tool_output>` / `<stored-data>` prompt-sentinel defanging.
+- **MCP Framing & Trusted Git (`src/mcp.rs`, `src/proc.rs`, `src/git_autocrlf.rs`):** Preserves primitive top-level `"id"` on oversized `>4 MiB` lines (`-32600`), rejects non-primitive `id` with `-32600` + `"id": null`, handles `RecvTimeoutError::Disconnected` cleanly, pins trusted OS `git` with case-insensitive `GIT_*` scrubbing and pure-Rust local-first Windows `core.autocrlf` (BOM, bare booleans, main-worktree `worktreeConfig`), and compacts new test files `<500` exec LOC (`297` tests).
+
 ## [5.11.0] - 2026-12-18
 
 ### Added
