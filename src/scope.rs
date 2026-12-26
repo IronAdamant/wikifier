@@ -443,6 +443,10 @@ fn walk_with(
             continue;
         };
         if k.is_dir() {
+            // Never cross into nested standalone `.git` repositories.
+            if path != canon_root && path.join(".git").exists() {
+                continue;
+            }
             if let Some(canon_dir) = crate::root_guard::canonical_within_root(canon_root, &path) {
                 if visited.insert(canon_dir) {
                     walk_with(

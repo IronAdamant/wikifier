@@ -229,6 +229,36 @@ pub fn record_head(root: &Path, head: &str) {
     let _ = crate::maps_out::write_status(root, &status);
 }
 
+/// If git HEAD moved since the map's recorded `head` and every map-affecting path in
+/// `then..now` is in `covered` (e.g., just refreshed by `record-change`), advance the
+/// recorded `head` to `now` so `behind_commits` reflects the up-to-date map.
+pub fn advance_head_if_covered(root: &Path, covered: &std::collections::BTreeSet<String>) {
+    let Some(then) = crate::maps_out::read_status(root)
+        .get("head")
+        .and_then(|h| h.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let Some(now) = head_sha(root) else {
+        return;
+    };
+    if then == now {
+        return;
+    }
+    let Some(paths) = changed_paths(root, &then, &now) else {
+        return;
+    };
+    let scope = scope::detect(root);
+    let all_covered = paths
+        .iter()
+        .filter(|path| touches_map(&scope, path))
+        .all(|path| covered.contains(path.as_str()));
+    if all_covered {
+        record_head(root, &now);
+    }
+}
+
 /// The tools whose answer comes from the map (or from the files the map lists) and so need
 /// it current. Names as the CLI and MCP give them.
 pub fn reads_map(tool: &str) -> bool {

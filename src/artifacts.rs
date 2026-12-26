@@ -304,8 +304,40 @@ pub fn write_health(root: &Path, rows: &[HealthRow]) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns the canonical on-disk relative path (forward slashes) for `rel` under `root`.
+/// On case-insensitive filesystems (macOS APFS, Windows NTFS) this reflects the true
+/// case-preserved on-disk spelling so case-only renames (`src/Baz.rs` -> `src/baz.rs`)
+/// can be reconciled instead of creating duplicate health rows.
+pub fn canonical_rel(root: &Path, rel: &str) -> Option<String> {
+    let canon_root = fs::canonicalize(root).ok()?;
+    let canon_file = fs::canonicalize(root.join(rel)).ok()?;
+    let stripped = canon_file.strip_prefix(&canon_root).ok()?;
+    let mut parts = Vec::new();
+    for comp in stripped.components() {
+        if let std::path::Component::Normal(s) = comp {
+            parts.push(s.to_string_lossy().into_owned());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 pub fn upsert_health_row(root: &Path, row: HealthRow) -> Result<(), String> {
     let mut rows = read_health_checked(root)?;
+    let canon_new = canonical_rel(root, &row.file);
+    rows.retain(|existing| {
+        if existing.file == row.file {
+            return true;
+        }
+        if existing.file.eq_ignore_ascii_case(&row.file)
+            && canon_new
+                .as_deref()
+                .is_some_and(|actual| actual == row.file)
+            && canonical_rel(root, &existing.file).as_deref() == canon_new.as_deref()
+        {
+            return false;
+        }
+        true
+    });
     if let Some(existing) = rows.iter_mut().find(|r| r.file == row.file) {
         *existing = row;
     } else {

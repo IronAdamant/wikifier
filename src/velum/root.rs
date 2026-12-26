@@ -297,7 +297,8 @@ fn strip_macos_data_volume(norm: &str) -> &str {
 
 fn matches_structural_home(norm: &str) -> bool {
     let norm = strip_macos_data_volume(norm);
-    if norm == "/root" {
+    let lo = norm.to_ascii_lowercase();
+    if lo == "/root" || lo == "/var/root" || lo == "/private/var/root" {
         return true;
     }
     let b = norm.as_bytes();
@@ -380,11 +381,18 @@ fn matches_windows_sysroot(norm: &str, sysroot: &str) -> bool {
 #[rustfmt::skip]
 const UNIX_SYS_ROOTS: &[&str] = &[
     "/etc", "/usr", "/bin", "/sbin", "/system", "/proc", "/sys", "/private/etc",
+    "/dev", "/library", "/applications", "/lib", "/lib64", "/boot",
+];
+
+#[rustfmt::skip]
+const UNIX_EXACT_BLOCKED_ROOTS: &[&str] = &[
+    "/users", "/home", "/volumes", "/private", "/var", "/private/var",
 ];
 
 /// Returns `true` if `path` resolves lexically or after canonicalising junctions/symlinks
 /// to an OS system directory (`%SystemRoot%`/`C:\Windows`, `/etc`, `/usr`, `/bin`,
-/// `/sbin`, `/System`, `/proc`, `/sys`).
+/// `/sbin`, `/System`, `/proc`, `/sys`, `/dev`, `/Library`, `/Applications`, or
+/// exact parent roots `/Users`, `/home`, `/Volumes`, `/private`, `/var`, `/private/var`).
 pub fn is_os_system_root(path: &Path) -> bool {
     let Some(cands) = candidates_for(path, env::current_dir().ok().as_deref()) else {
         return false;
@@ -396,9 +404,10 @@ pub fn is_os_system_root(path: &Path) -> bool {
             && b[2] == b'/'
             && matches_windows_sysroot(n, &format!("{}/windows", &n[..2]));
         let lo = strip_macos_data_volume(n).to_ascii_lowercase();
-        win || UNIX_SYS_ROOTS
-            .iter()
-            .any(|r| lo == *r || lo.strip_prefix(r).is_some_and(|s| s.starts_with('/')))
+        win || UNIX_EXACT_BLOCKED_ROOTS.iter().any(|r| lo == *r)
+            || UNIX_SYS_ROOTS
+                .iter()
+                .any(|r| lo == *r || lo.strip_prefix(r).is_some_and(|s| s.starts_with('/')))
     });
     structural
         || ["SystemRoot", "WINDIR"].into_iter().any(|var| {
@@ -452,14 +461,21 @@ pub fn validate_root_path(path: &Path, allow_home_root: bool) -> Result<PathBuf,
             )));
         }
     }
-    let sanitized = sanitize_ntfs_path(path);
-    refuse_if_disallowed_root(&sanitized, allow_home_root)?;
-    if (cfg!(windows) || is_windows_style_str(&raw)) && has_ntfs_ads(path) {
-        return Err(RootError::UnsafePath(format!(
-            "NTFS alternate data stream not allowed: '{raw}'"
-        )));
+    let win_style = cfg!(windows) || is_windows_style_str(&raw);
+    if win_style {
+        let sanitized = sanitize_ntfs_path(path);
+        refuse_if_disallowed_root(&sanitized, allow_home_root)?;
+        if has_ntfs_ads(path) {
+            return Err(RootError::UnsafePath(format!(
+                "NTFS alternate data stream not allowed: '{raw}'"
+            )));
+        }
+        Ok(sanitized)
+    } else {
+        let stripped = strip_verbatim_prefix(path);
+        refuse_if_disallowed_root(&stripped, allow_home_root)?;
+        Ok(stripped)
     }
-    Ok(sanitized)
 }
 
 /// Parses a git worktree/submodule `.git` file (`gitdir: <path>`) and returns its target.
@@ -495,12 +511,13 @@ pub fn has_git_marker(dir: &Path) -> bool {
 /// Dynamically discovers the nearest enclosing git repository root starting from `start`.
 pub fn discover_git_root(start: &Path, allow_home_root: bool) -> Result<PathBuf, RootError> {
     let sanitized = validate_root_path(start, allow_home_root)?;
-    let resolved = fs::canonicalize(&sanitized)
-        .map(|c| strip_verbatim_prefix(&c))
-        .unwrap_or_else(|_| match (sanitized.is_absolute(), env::current_dir()) {
-            (false, Ok(cwd)) => strip_verbatim_prefix(&cwd.join(&sanitized)),
-            _ => sanitized.clone(),
-        });
+    let canon = fs::canonicalize(&sanitized).map_err(|e| {
+        RootError::InvalidPath(format!(
+            "path '{}' does not exist or is inaccessible: {e}",
+            sanitized.display()
+        ))
+    })?;
+    let resolved = strip_verbatim_prefix(&canon);
     refuse_if_disallowed_root(&resolved, allow_home_root)?;
     let walk = resolved
         .is_file()
@@ -576,5 +593,16 @@ mod tests {
         ));
         assert!(is_os_system_root(Path::new("/System/Volumes/Data")));
         assert!(is_os_system_root(Path::new("/System/Volumes/Data/etc")));
+        assert!(is_os_system_root(Path::new("/Users")));
+        assert!(is_os_system_root(Path::new("/Users/aron/..")));
+        assert!(is_os_system_root(Path::new("/System/Volumes/Data/Users")));
+        assert!(is_os_system_root(Path::new("/private")));
+        assert!(is_os_system_root(Path::new("/private/var")));
+        assert!(is_os_system_root(Path::new("/var")));
+        assert!(is_os_system_root(Path::new("/Library")));
+        assert!(is_os_system_root(Path::new("/dev")));
+        assert!(!is_os_system_root(Path::new("/private/var/folders/x/T/r")));
+        assert!(is_home_dir_with_env(Path::new("/var/root"), &[]));
+        assert!(is_home_dir_with_env(Path::new("/private/var/root"), &[]));
     }
 }

@@ -259,7 +259,11 @@ fn gitignore_candidates(root: &Path, dashboard: &str) -> Vec<String> {
         let path = root.join(name);
         let generated = matches!(
             *name,
-            "file_health.json" | "file_health.md" | "library.md" | "pending_updates.md"
+            "file_health.json"
+                | "file_health.md"
+                | "library.md"
+                | "pending_updates.md"
+                | "journal"
         );
         if !path.exists() && !generated {
             continue;
@@ -272,7 +276,7 @@ fn gitignore_candidates(root: &Path, dashboard: &str) -> Vec<String> {
         {
             continue;
         }
-        if path.is_dir() {
+        if path.is_dir() || *name == "journal" {
             out.push(format!("/{name}/"));
         } else {
             out.push(format!("/{name}"));

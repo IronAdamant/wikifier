@@ -31,7 +31,7 @@ const EXPECTED_FILES: &[(&str, &str)] = &[
     ),
     (
         "root.rs",
-        "dfdad08d597fc9a9f80e6bab7831c61f90e4560ecbc3dee182372dff03dd8a7e",
+        "68f079699ed93cf8ae4d88c301e2e746e990a2aaf5822d8ab472df74dfcb7005",
     ),
 ];
 

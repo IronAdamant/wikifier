@@ -878,7 +878,7 @@ fn update_maps_inner(
         note_lookup_only();
     }
     if documents {
-        let _ = seed_health_from_map(root);
+        let _ = seed_health_from_map(root, &stale);
     }
     // A worktree overlay builds library.md and the folder cards only when something asks
     // for them (session_bootstrap), then keeps them current when an edge changes. Writing
@@ -1024,6 +1024,7 @@ fn map_recorded(root: &Path, rels: &[String]) -> (Vec<(String, &'static str)>, O
         _ => BTreeSet::new(),
     };
     let after = cache::index_by_path(root);
+    crate::fresh::advance_head_if_covered(root, &in_scope);
     for rel in &sources {
         let state = if !in_scope.contains(rel) {
             "out_of_scope"
@@ -1121,11 +1122,19 @@ fn attach_warning(mut value: Json, warning: Option<String>) -> Json {
     value
 }
 
-fn seed_health_from_map(root: &Path) -> Result<(), String> {
+fn seed_health_from_map(root: &Path, stale: &[String]) -> Result<(), String> {
     let mut rows = artifacts::read_health_checked(root)?;
+    let mut changed = false;
+    if !stale.is_empty() && !crate::worktree::is_overlay(root) {
+        let stale_set: BTreeSet<&str> = stale.iter().map(String::as_str).collect();
+        let before = rows.len();
+        rows.retain(|r| !stale_set.contains(r.file.as_str()));
+        if rows.len() != before {
+            changed = true;
+        }
+    }
     let known: BTreeSet<String> = rows.iter().map(|r| r.file.clone()).collect();
     let stamp = local_stamp();
-    let mut changed = false;
     let scoped = monitored_seed_prefixes(root);
     let indexed = cache::index_by_path(root);
     for rel in cache::all_paths(root) {
@@ -1985,8 +1994,42 @@ pub fn check_changes(root: &Path) -> Json {
         Ok(r) => r,
         Err(e) => return fail("CorruptStoreError", e),
     };
+    let mut changed_rows = false;
+    // Reconcile case-only renames on case-insensitive filesystems (e.g. macOS APFS):
+    // if a tracked row's path exists on disk only under a different case (`src/Baz.rs`
+    // -> `src/baz.rs`), migrate or deduplicate it to the true on-disk casing.
+    let mut reconciled_rows: Vec<HealthRow> = Vec::with_capacity(rows.len());
+    let mut exact_seen: BTreeSet<String> = rows
+        .iter()
+        .filter(|r| {
+            artifacts::canonical_rel(root, &r.file)
+                .as_deref()
+                .is_none_or(|actual| actual == r.file)
+        })
+        .map(|r| r.file.clone())
+        .collect();
+    for mut r in rows {
+        if let Some(actual) = artifacts::canonical_rel(root, &r.file) {
+            if actual != r.file && actual.eq_ignore_ascii_case(&r.file) {
+                changed_rows = true;
+                if exact_seen.contains(&actual) {
+                    continue;
+                }
+                r.file = actual.clone();
+                exact_seen.insert(actual);
+            }
+        }
+        reconciled_rows.push(r);
+    }
+    rows = reconciled_rows;
     let mut watched: BTreeSet<String> = rows.iter().map(|r| r.file.clone()).collect();
     for rel in cache::all_paths(root) {
+        if let Some(actual) = artifacts::canonical_rel(root, &rel) {
+            if actual != rel && actual.eq_ignore_ascii_case(&rel) {
+                watched.insert(actual);
+                continue;
+            }
+        }
         watched.insert(rel);
     }
     for entry in scope::read_path_list(root, "monitored_paths.txt") {
@@ -2008,7 +2051,6 @@ pub fn check_changes(root: &Path) -> Json {
     }
     let reason = "content changed since last mark-green (check-changes)";
     let mut dirty = Vec::new();
-    let mut changed_rows = false;
     // Journal entries and pending items are written once at the end, not once per file.
     let mut notes: Vec<(String, String)> = Vec::new();
     let mut pending_rels: Vec<String> = Vec::new();
@@ -5424,7 +5466,7 @@ pub(crate) fn dispatch_main(
                 flag_on(flags, "from-commits") || flag_on(flags, "from_commits"),
             )
         }
-        "seed-health" => match seed_health_from_map(root) {
+        "seed-health" => match seed_health_from_map(root, &[]) {
             Ok(()) => ok(vec![("seeded", Json::Bool(true))]),
             Err(err) => fail("HealthError", err),
         },
